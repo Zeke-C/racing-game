@@ -45,6 +45,9 @@ var overlay: PanelContainer
 var overlay_label: RichTextLabel
 
 # 测试用（命令行 -- --autopilot / --pick=1 / --shot=路径 / --shot-time=秒）
+var style := 0
+var showcase := false
+var hud: Control
 var autopilot := false
 var auto_pick: Array = []
 var shot_path := ""
@@ -69,7 +72,7 @@ func _setup_input() -> void:
 				"left": [KEY_A, KEY_LEFT], "right": [KEY_D, KEY_RIGHT],
 		"whistle": [KEY_SPACE],
 		"dev1": [KEY_J], "dev2": [KEY_K], "dev3": [KEY_L],
-		"restart": [KEY_R], "pick1": [KEY_1], "pick2": [KEY_2], "pick3": [KEY_3],
+		"restart": [KEY_R], "style": [KEY_F2], "pick1": [KEY_1], "pick2": [KEY_2], "pick3": [KEY_3],
 	}
 	for action in map:
 		if not InputMap.has_action(action):
@@ -82,7 +85,11 @@ func _setup_input() -> void:
 
 func _parse_args() -> void:
 	for a in OS.get_cmdline_user_args():
-		if a == "--autopilot":
+		if a == "--showcase":
+			showcase = true
+		elif a.begins_with("--style="):
+			style = int(a.split("=")[1])
+		elif a == "--autopilot":
 			autopilot = true
 		elif a.begins_with("--pick="):
 			for n in a.split("=")[1].split(","):
@@ -193,7 +200,7 @@ func _build_ui() -> void:
 	camera.far = 600.0
 	viewport.add_child(camera)
 
-	var hud := Control.new()
+	hud = Control.new()
 	hud.set_anchors_preset(Control.PRESET_FULL_RECT)
 	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	center.add_child(hud)
@@ -381,17 +388,22 @@ func _start(ids: Array) -> void:
 	_refresh_panels()
 
 
-func _build_world(device_ids: Array) -> void:
+func _build_world(device_ids: Array, keep_track := false) -> void:
 	for c in world_root.get_children():
+		world_root.remove_child(c)
 		c.queue_free()
-	track = StageTown.build_track()
+	if not keep_track:
+		track = StageTown.build_track()
 	info = StageTown.info()
 	var r := WorldBuilder.build(world_root, track, info)
 	crate_nodes = r["crates"]
+	for i in track.obstacles.size():
+		(crate_nodes[i] as Node3D).visible = track.obstacles[i]["alive"]
 	crowd_nodes = r["crowds"]
 	car = CarVisual.new()
 	world_root.add_child(car)
 	car.setup(device_ids)
+	Style.apply(style, world_root)
 	profile.track = track
 	profile.info = info
 	var start_s: float = info["start_s"]
@@ -454,6 +466,13 @@ func _process(dt: float) -> void:
 				sim.auto_drive = false
 				sim.in_steer = 0.0
 				sim.step(dt)
+	if Input.is_action_just_pressed("style"):
+		style = (style + 1) % Style.NAMES.size()
+		_toast("画面风格：" + Style.NAMES[style], Pal.BRASS)
+		if state == State.SELECT:
+			_build_world([])
+		else:
+			_build_world(chosen_devices, true)   # 保留目前的比赛进度
 	if state != State.SELECT and Input.is_action_just_pressed("restart"):
 		_enter_select()
 	if sim:
@@ -572,6 +591,13 @@ func _update_camera(dt: float, s: float, lat: float, y: float) -> void:
 	var car_pos := track.world_pos(s, lat, y)
 	var ground_y := track.height_at(s)
 	var target := Vector3(car_pos.x, ground_y, car_pos.z)
+	if showcase:
+		# 展示用镜头：靠近、低角度、斜后方
+		var right := Vector3(cos(cam_heading), 0, sin(cam_heading))
+		camera.position = target - fwd * 6.5 + right * 3.5 + Vector3(0, 3.2, 0)
+		camera.look_at(target + fwd * 7.0 + Vector3(0, 1.2, 0), Vector3.UP)
+		hud.visible = false
+		return
 	camera.position = target - fwd * 14.0 + Vector3(0, 13.5, 0)
 	camera.look_at(target + fwd * 9.0, Vector3.UP)
 
