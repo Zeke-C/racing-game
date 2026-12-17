@@ -66,8 +66,7 @@ func _ready() -> void:
 # ===================================================================== 输入
 func _setup_input() -> void:
 	var map := {
-		"throttle": [KEY_W, KEY_UP], "brake": [KEY_S, KEY_DOWN],
-		"left": [KEY_A, KEY_LEFT], "right": [KEY_D, KEY_RIGHT],
+				"left": [KEY_A, KEY_LEFT], "right": [KEY_D, KEY_RIGHT],
 		"whistle": [KEY_SPACE],
 		"dev1": [KEY_J], "dev2": [KEY_K], "dev3": [KEY_L],
 		"restart": [KEY_R], "pick1": [KEY_1], "pick2": [KEY_2], "pick3": [KEY_3],
@@ -318,7 +317,7 @@ func _build_ui() -> void:
 		dc.custom_minimum_size = Vector2(0, 80)
 		rv.add_child(dc)
 		device_cards.append(dc)
-	var keys := _label("W 加速　S 刹车　A D 换车道\n空格 拉汽笛（按住，放汽）\nJ K L 装置　　R 重新开始", 15, Pal.INK_SOFT)
+	var keys := _label("A D 左右移动（按住）\n空格 拉汽笛（按住，放汽）\nJ K L 装置　　R 重新开始", 15, Pal.INK_SOFT)
 	rv.add_child(keys)
 
 
@@ -347,9 +346,9 @@ func _show_select_text() -> void:
 		t += "%s[b]按 %d[/b]　%s\n" % [mark, i + 1, rows[i]]
 	if not picking.is_empty():
 		t += "\n已选：%s" % "、".join(picking.map(func(i): return names[i]))
-	t += "\n\n[color=#6b4a2b]操作：方向盘会自己沿路走，你用 A/D 换车道、W/S 控制速度。\n"
+	t += "\n\n[color=#6b4a2b]操作：车子会自己往前开，过急弯会自己减速；你只要按住 A/D 左右移动。\n"
 	t += "锅炉压力会自己往上涨，用装置把蒸汽花掉；满了按住空格拉汽笛放汽，放太慢会爆缸。\n"
-	t += "弯道太快会甩尾撞墙——看到“前方急弯”就要踩 S。[/color]"
+	t += "注意：在弯道里开火箭会太快，甩尾撞墙、伤轮子。[/color]"
 	overlay_label.text = t
 
 
@@ -452,8 +451,8 @@ func _process(dt: float) -> void:
 			_race_step(dt)
 		State.RESULT:
 			if sim:
-				sim.in_throttle = false
-				sim.in_brake = true
+				sim.auto_drive = false
+				sim.in_steer = 0.0
 				sim.step(dt)
 	if state != State.SELECT and Input.is_action_just_pressed("restart"):
 		_enter_select()
@@ -473,12 +472,7 @@ func _race_step(dt: float) -> void:
 	if autopilot:
 		_autopilot(dt)
 	else:
-		sim.in_throttle = Input.is_action_pressed("throttle")
-		sim.in_brake = Input.is_action_pressed("brake")
-		if Input.is_action_just_pressed("left"):
-			sim.in_lane = -1
-		elif Input.is_action_just_pressed("right"):
-			sim.in_lane = 1
+		sim.in_steer = Input.get_axis("left", "right")
 		sim.in_whistle = Input.is_action_pressed("whistle")
 		for i in 3:
 			if Input.is_action_just_pressed("dev%d" % (i + 1)):
@@ -603,14 +597,11 @@ func _refresh_panels() -> void:
 	if sim:
 		gauge.pressure = sim.pressure
 		gauge.over = sim.over_timer
-		var turn := sim.next_sharp_turn(70.0)
+		var turn := sim.next_sharp_turn(50.0)
 		if sim.skid > 0.5:
-			turn_label.text = "甩尾！太快了，踩 S！"
-		elif not turn.is_empty():
-			if turn[0] < 2.0:
-				turn_label.text = "弯道中 · 建议 %d km/h 以下" % int(turn[1] * 3.6)
-			else:
-				turn_label.text = "前方急弯 %d 米 · 建议 %d km/h 以下" % [int(turn[0]), int(turn[1] * 3.6)]
+			turn_label.text = "甩尾！弯道里太快了！"
+		elif not turn.is_empty() and sim.boost > 0.0:
+			turn_label.text = "小心！火箭冲进弯道会甩尾"
 		else:
 			turn_label.text = ""
 		speed_label.text = "%d km/h" % int(sim.speed_kmh())
@@ -651,28 +642,23 @@ func _fmt_time(t: float) -> String:
 
 
 # ===================================================================== 测试工具
-## 简单的自动驾驶：挑最不会撞箱的车道，急弯前刹车，压力高就用装置或拉汽笛。
+## 简单的自动驾驶：左右移到最不会撞箱的位置，压力高就用装置或拉汽笛。
 func _autopilot(_dt: float) -> void:
-	var best := sim.lane
+	var best := sim.lat
 	var best_cost := INF
-	for li in sim.lanes.size():
-		var cand: float = sim.lanes[li]
-		var cost := absf(li - sim.lane) * 2.0
+	for cand in [-5.0, -3.5, -1.75, 0.0, 1.75, 3.5, 5.0]:
+		var cost := absf(cand - sim.lat) * 0.6
 		for o in track.obstacles:
 			if not o["alive"]:
 				continue
 			var ds: float = o["s"] - sim.s
-			if ds > -1.0 and ds < 35.0 and absf(o["lat"] - cand) < 1.6:
+			if ds > -1.0 and ds < 35.0 and absf(o["lat"] - cand) < 1.8:
 				cost += 40.0 - ds
 		if cost < best_cost:
 			best_cost = cost
-			best = li
-	if best != sim.lane:
-		sim.in_lane = signi(best - sim.lane)
-	var turn := sim.next_sharp_turn(40.0)
-	var slow: bool = not turn.is_empty() and sim.speed > turn[1] * 0.95
-	sim.in_throttle = not slow
-	sim.in_brake = slow
+			best = cand
+	sim.in_steer = clampf((best - sim.lat) * 0.8 - sim.lat_vel * 0.25, -1.0, 1.0)
+	var slow: bool = not sim.next_sharp_turn(70.0).is_empty()
 	sim.in_whistle = sim.pressure > 95.0
 	for i in sim.devices.size():
 		var d: Dictionary = sim.devices[i]
@@ -683,7 +669,7 @@ func _autopilot(_dt: float) -> void:
 				if track.in_crowd_zone(sim.s) and sim.grounded and not sim.crowd_air_done:
 					sim.in_device[i] = true
 			"rocket":
-				if sim.pressure > 70.0 and not slow and sim.next_sharp_turn(70.0).is_empty():
+				if sim.pressure > 70.0 and not slow:
 					sim.in_device[i] = true
 
 

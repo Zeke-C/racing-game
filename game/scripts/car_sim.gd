@@ -4,7 +4,7 @@ extends RefCounted
 ## 每帧由 main.gd 设置输入后调用 step(dt)，事件放进 events 供画面和 HUD 读取。
 ##
 ## 操作模型（v0.6）：
-## - 方向盘自动沿路走；玩家用 A/D 换车道、W/S 控制速度
+## - 车子自己往前开，过急弯会自己减速；玩家只用 A/D 左右移动（按住移动，放开就停）
 ## - 锅炉压力自己往上涨，用装置把它“花掉”；满了不花就爆缸
 ## - 空格 = 拉汽笛：放掉蒸汽，观众喜欢（在观众区效果加倍）
 
@@ -14,9 +14,8 @@ const RED_LINE := 120.0
 const LANE_W := 3.5
 
 # ---------- 输入（每帧由外部设置） ----------
-var in_throttle := false
-var in_brake := false
-var in_lane := 0                # 本帧换车道：-1 左 / +1 右
+var in_steer := 0.0             # 按住 A / D：-1 左 ~ +1 右
+var auto_drive := true          # 自动往前开（结束时关掉，车会慢慢停下）
 var in_whistle := false         # 按住
 var in_device := [false, false, false]   # 本帧按下
 
@@ -24,8 +23,7 @@ var in_device := [false, false, false]   # 本帧按下
 var track: Track
 var s := 0.0
 var lat := 0.0
-var lane := 0                   # 车道编号，0 = 最左
-var lanes: Array = []           # 每条车道的横向位置
+var lat_vel := 0.0              # 横向速度（平滑加减速，不会一下子跳过去）
 var psi := 0.0                  # 车头相对赛道方向的偏角（画面用）
 var steer_visual := 0.0
 var speed := 0.0
@@ -72,11 +70,7 @@ func _init(t: Track, start_s: float, starting_devices: Array) -> void:
 	track = t
 	s = start_s
 	y = track.height_at(s)
-	var n := int(track.width / LANE_W)
-	for i in n:
-		lanes.append(-LANE_W * (n - 1) * 0.5 + LANE_W * i)
-	lane = n / 2
-	lat = lanes[lane]
+	lat = 0.0
 	for id in starting_devices:
 		add_device(id)
 
@@ -181,7 +175,6 @@ func step(dt: float) -> void:
 	_step_vertical(dt)
 	_step_obstacles()
 	_step_crowd(dt)
-	in_lane = 0
 	in_device = [false, false, false]
 
 
@@ -275,32 +268,36 @@ func _step_drive(dt: float) -> void:
 		top *= lerpf(0.72, 0.95, susp)
 	var power := 0.0 if stall > 0.0 else 1.0
 
+	# 自动驾驶速度：平常全速，前方有急弯就提前减速到安全速度
+	var target_v := top if auto_drive else 0.0
+	if auto_drive:
+		var d := 0.0
+		while d < 45.0:
+			var v_allow := sqrt(pow(safe_speed_at(s + d) * 0.97, 2.0) + 2.0 * 14.0 * d)
+			target_v = minf(target_v, v_allow)
+			d += 3.0
 	var a := 0.0
-	if in_throttle:
-		if speed < top:
-			a += (11.0 * (1.0 - maxf(speed, 0.0) / top) + 2.0) * power
+	if speed < target_v:
+		a += (11.0 * (1.0 - maxf(speed, 0.0) / top) + 2.0) * power
+	elif speed > target_v + 0.5 and boost <= 0.0:
+		a -= 18.0 if auto_drive else 6.0
 	if boost > 0.0 and speed < top + 10.0:
 		a += 20.0
-	if in_brake:
-		a -= 22.0 if speed > 0.5 else 0.0
-	if not in_throttle and not in_brake and boost <= 0.0:
-		a -= signf(speed) * (1.5 + 0.01 * speed * speed)
 	if speed > top + (10.0 if boost > 0.0 else 0.0):
 		a -= (speed - top) * 0.8
 	if grounded:
 		a -= G * prev_slope * 0.5
 	speed = maxf(0.0, speed + a * dt)
 
-	# 换车道（自动方向盘）
-	if in_lane != 0 and grounded:
-		lane = clampi(lane + in_lane, 0, lanes.size() - 1)
-	var target: float = lanes[lane]
+	# 左右移动：按住就慢慢加速横移，放开就慢慢停下（平滑，不会一下子跳过去）
+	var want := in_steer * 6.0 if grounded else lat_vel
+	lat_vel = move_toward(lat_vel, want, 16.0 * dt)
 
-	# 弯道太快 → 甩尾，被甩向弯道外侧
+	# 弯道太快（通常是在弯道里开火箭）→ 甩尾，被甩向弯道外侧
 	var safe := safe_speed_at(s)
 	var turn_dir := signf(track.heading_at(s + 4.0) - track.heading_at(s - 4.0))
 	skid = maxf(0.0, speed - safe) if grounded else 0.0
-	var lat_v := clampf((target - lat) * 5.0, -7.0, 7.0)
+	var lat_v := lat_vel
 	if skid > 0.0:
 		lat_v -= turn_dir * skid * 1.6
 		speed -= skid * 1.2 * dt
@@ -318,16 +315,16 @@ func _step_drive(dt: float) -> void:
 	var half := track.width * 0.5 - 0.9
 	if absf(lat) > half:
 		lat = half * signf(lat)
-		lane = 0 if lat < 0.0 else lanes.size() - 1
-		if wall_cd <= 0.0:
+		lat_vel = 0.0
+		if skid > 0.0 and wall_cd <= 0.0:
 			wall_cd = 1.0
 			speed *= 0.6
 			events.append({"type": "wall"})
 			damage("wheels", 1, "弯道太快撞墙")
 
-	# 石板路高速行驶会磨损轮子
-	if surf == "cobble" and grounded and speed > 17.0:
-		cobble_wear += dt * (speed - 17.0) / 10.0 * (1.5 - susp)
+	# 在石板路上开火箭（太快）会磨损轮子
+	if surf == "cobble" and grounded and boost > 0.0 and speed > 20.0:
+		cobble_wear += dt * (speed - 17.0) / 8.0 * (1.5 - susp)
 		if cobble_wear >= 1.0:
 			cobble_wear = 0.0
 			damage("wheels", 1, "石板路颠簸")
