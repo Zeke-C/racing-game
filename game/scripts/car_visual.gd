@@ -9,9 +9,11 @@ var steam: CPUParticles3D
 var smoke: CPUParticles3D
 var flame: CPUParticles3D
 var burst: CPUParticles3D
+var whistle: CPUParticles3D
 
 
 func setup(device_ids: Array) -> void:
+	scale = Vector3.ONE * 0.8
 	body = Node3D.new()
 	add_child(body)
 	_mesh_box(Vector3(1.9, 0.6, 3.2), Pal.PLAYER, Vector3(0, 0.85, 0))          # 车身
@@ -65,6 +67,13 @@ func setup(device_ids: Array) -> void:
 	flame.initial_velocity_min = 6.0
 	flame.initial_velocity_max = 9.0
 	flame.gravity = Vector3.ZERO
+	whistle = _particles(Color.WHITE, Vector3(0.45, 2.6, 0.4), 0.7)
+	whistle.emitting = false
+	whistle.amount = 40
+	whistle.direction = Vector3(1, 1, 0)
+	whistle.initial_velocity_min = 5.0
+	whistle.initial_velocity_max = 8.0
+	_mesh_cyl(0.1, 0.14, 0.5, Pal.BRASS, Vector3(0.45, 2.3, 0.4), 0.3)   # 汽笛
 	burst = _particles(Color("e0742c"), Vector3(0, 2.0, 0.6), 0.6)
 	burst.emitting = false
 	burst.one_shot = true
@@ -184,17 +193,18 @@ func sync(sim: CarSim, track: Track) -> void:
 	var pitch := atan(sim.prev_slope) if sim.grounded else clampf(atan(sim.vy / maxf(absf(sim.speed), 1.0)) * 0.6, -0.5, 0.5)
 	basis = Basis(Vector3.UP, -sim.heading()) * Basis(Vector3.RIGHT, pitch)
 	# 转向时车身微微侧倾
-	body.rotation.z = lerpf(body.rotation.z, -sim.in_steer * 0.06 * minf(1.0, absf(sim.speed) / 10.0), 0.2)
+	body.rotation.z = lerpf(body.rotation.z, -sim.steer_visual * 0.08 * minf(1.0, absf(sim.speed) / 10.0), 0.2)
 	for i in wheels.size():
 		var w: Node3D = wheels[i]
 		w.rotation.x = -sim.wheel_spin
 		if i < 2:
-			w.rotation.y = -sim.in_steer * 0.35
+			w.rotation.y = -sim.steer_visual * 0.35
 	steam.amount = 24
 	steam.speed_scale = 0.5 + sim.pressure / 80.0
 	steam.emitting = sim.pressure > 5.0
 	smoke.emitting = sim.any_damaged()
 	flame.emitting = sim.boost > 0.0
+	whistle.emitting = sim.whistling
 
 
 func explode() -> void:

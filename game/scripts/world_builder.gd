@@ -75,6 +75,12 @@ static func _build_road(root: Node3D, track: Track) -> void:
 			var c := _surface_color(track, s, i)
 			_quad(st, track.world_pos(s, l1, y1), track.world_pos(s, l2, y1),
 				track.world_pos(s2, l2, y2), track.world_pos(s2, l1, y2), c)
+		# 车道虚线
+		if int(s) % 4 < 2:
+			for i in range(1, lanes):
+				var lx := -half + track.width * i / lanes
+				_quad(st, track.world_pos(s, lx - 0.08, y1 + 0.01), track.world_pos(s, lx + 0.08, y1 + 0.01),
+					track.world_pos(s2, lx + 0.08, y2 + 0.01), track.world_pos(s2, lx - 0.08, y2 + 0.01), Color("efe4c6"))
 		# 人行道 + 路肩斜坡
 		for side in [-1.0, 1.0]:
 			var a: float = half * side

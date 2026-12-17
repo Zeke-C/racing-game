@@ -24,14 +24,15 @@ var race_time := 0.0
 var countdown := 0.0
 var tower_time := -1.0
 var obj_state := {}            # id → "pending" / "done" / "failed"
-var chosen_device := "rocket"
+var chosen_devices: Array = []
+var picking: Array = []
 
 # UI
 var viewport: SubViewport
 var blueprint: Blueprint
 var parts_list: PartsList
 var gauge: PressureGauge
-var coal_bar: ProgressBar
+var turn_label: Label
 var speed_label: Label
 var device_cards: Array = []
 var profile: ProfileStrip
@@ -45,10 +46,9 @@ var overlay_label: RichTextLabel
 
 # 测试用（命令行 -- --autopilot / --pick=1 / --shot=路径 / --shot-time=秒）
 var autopilot := false
-var auto_pick := -1
+var auto_pick: Array = []
 var shot_path := ""
 var shot_time := -1.0
-var ap_shovel_t := 0.0
 var sim_accum := 0.0
 const SIM_DT := 1.0 / 120.0
 
@@ -59,8 +59,8 @@ func _ready() -> void:
 	font = _make_font()
 	_build_ui()
 	_enter_select()
-	if auto_pick >= 0:
-		_pick(auto_pick)
+	if not auto_pick.is_empty():
+		_start(auto_pick.map(func(i): return STARTERS[i]))
 
 
 # ===================================================================== 输入
@@ -68,7 +68,7 @@ func _setup_input() -> void:
 	var map := {
 		"throttle": [KEY_W, KEY_UP], "brake": [KEY_S, KEY_DOWN],
 		"left": [KEY_A, KEY_LEFT], "right": [KEY_D, KEY_RIGHT],
-		"shovel": [KEY_SPACE], "vent": [KEY_Q],
+		"whistle": [KEY_SPACE],
 		"dev1": [KEY_J], "dev2": [KEY_K], "dev3": [KEY_L],
 		"restart": [KEY_R], "pick1": [KEY_1], "pick2": [KEY_2], "pick3": [KEY_3],
 	}
@@ -86,7 +86,8 @@ func _parse_args() -> void:
 		if a == "--autopilot":
 			autopilot = true
 		elif a.begins_with("--pick="):
-			auto_pick = int(a.split("=")[1]) - 1
+			for n in a.split("=")[1].split(","):
+				auto_pick.append(int(n) - 1)
 		elif a.begins_with("--shot="):
 			shot_path = a.split("=")[1]
 		elif a.begins_with("--shot-time="):
@@ -217,6 +218,17 @@ func _build_ui() -> void:
 	timer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	hud.add_child(timer_label)
 
+	turn_label = _label("", 30, Pal.DANGER)
+	turn_label.add_theme_color_override("font_outline_color", Color("1e150e"))
+	turn_label.add_theme_constant_override("outline_size", 8)
+	turn_label.anchor_left = 0.5
+	turn_label.anchor_right = 0.5
+	turn_label.offset_left = -300
+	turn_label.offset_right = 300
+	turn_label.offset_top = 120
+	turn_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hud.add_child(turn_label)
+
 	var obj_panel := PanelContainer.new()
 	obj_panel.add_theme_stylebox_override("panel", _panel_style(Color(Pal.PARCHMENT, 0.92)))
 	obj_panel.anchor_top = 1.0
@@ -293,9 +305,8 @@ func _build_ui() -> void:
 	gauge.font = font
 	gauge.custom_minimum_size = Vector2(0, 290)
 	rv.add_child(gauge)
-	rv.add_child(_label("炉火（连打 空格 铲煤）", 16, Pal.INK_SOFT))
-	coal_bar = _bar(Color("e0742c"))
-	rv.add_child(coal_bar)
+	var boiler_hint := _label("压力会自己涨 → 用装置把它花掉\n满了就按住 空格 拉汽笛放汽（观众爱听）", 15, Pal.INK_SOFT)
+	rv.add_child(boiler_hint)
 	speed_label = _label("0 km/h", 34)
 	speed_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	rv.add_child(speed_label)
@@ -307,31 +318,56 @@ func _build_ui() -> void:
 		dc.custom_minimum_size = Vector2(0, 80)
 		rv.add_child(dc)
 		device_cards.append(dc)
-	var keys := _label("W 油门　S 刹车 / 倒车　A D 转向\n空格 铲煤（连打）　Q 泄压（按住）\nJ K L 装置　　R 重新开始", 15, Pal.INK_SOFT)
+	var keys := _label("W 加速　S 刹车　A D 换车道\n空格 拉汽笛（按住，放汽）\nJ K L 装置　　R 重新开始", 15, Pal.INK_SOFT)
 	rv.add_child(keys)
 
 
 # ===================================================================== 流程
 func _enter_select() -> void:
 	state = State.SELECT
+	picking.clear()
 	_build_world([])
 	overlay.visible = true
-	var t := "[center][b][font_size=34]%s[/font_size][/b][/center]\n\n" % StageTown.info()["name"]
-	t += "所有人开同一辆基础车。选 1 个起始装置：\n\n"
-	t += "[b]按 1　小火箭[/b]　　直道上 2 秒加速（点按 J）\n"
-	t += "[b]按 2　弹簧跳板[/b]　原地弹起，跳过木箱、在观众区腾空（点按 J）\n"
-	t += "[b]按 3　铁撞角[/b]　　被动：撞开木箱不减速、不受损\n\n"
-	t += "[color=#6b4a2b]提示：锅炉压力会一直掉，要连打空格铲煤；但压力超过 100 太久会爆缸，要按 Q 泄压。[/color]"
-	overlay_label.text = t
+	_show_select_text()
 	sim = null
 	_refresh_panels()
 
 
+func _show_select_text() -> void:
+	var names := ["小火箭", "弹簧跳板", "铁撞角"]
+	var t := "[center][b][font_size=34]%s[/font_size][/b][/center]\n\n" % StageTown.info()["name"]
+	t += "所有人开同一辆基础车。选 [b]2 个[/b]起始装置（按数字键）：\n\n"
+	var rows := [
+		"小火箭　　点按：2 秒加速（耗 30 蒸汽）",
+		"弹簧跳板　点按：原地弹起，跳过木箱、在观众区腾空（耗 20）",
+		"铁撞角　　被动撞开木箱；点按：冲撞 1 秒（耗 15）",
+	]
+	for i in 3:
+		var mark := "✔ " if picking.has(i) else "　"
+		t += "%s[b]按 %d[/b]　%s\n" % [mark, i + 1, rows[i]]
+	if not picking.is_empty():
+		t += "\n已选：%s" % "、".join(picking.map(func(i): return names[i]))
+	t += "\n\n[color=#6b4a2b]操作：方向盘会自己沿路走，你用 A/D 换车道、W/S 控制速度。\n"
+	t += "锅炉压力会自己往上涨，用装置把蒸汽花掉；满了按住空格拉汽笛放汽，放太慢会爆缸。\n"
+	t += "弯道太快会甩尾撞墙——看到“前方急弯”就要踩 S。[/color]"
+	overlay_label.text = t
+
+
 func _pick(i: int) -> void:
-	chosen_device = STARTERS[i]
+	if picking.has(i):
+		picking.erase(i)
+	else:
+		picking.append(i)
+	_show_select_text()
+	if picking.size() >= 2:
+		_start(picking.map(func(k): return STARTERS[k]))
+
+
+func _start(ids: Array) -> void:
+	chosen_devices = ids
 	info = StageTown.info()
-	_build_world([chosen_device])
-	sim = CarSim.new(track, info["start_s"], chosen_device)
+	_build_world(chosen_devices)
+	sim = CarSim.new(track, info["start_s"], chosen_devices)
 	race_time = 0.0
 	tower_time = -1.0
 	obj_state.clear()
@@ -439,10 +475,11 @@ func _race_step(dt: float) -> void:
 	else:
 		sim.in_throttle = Input.is_action_pressed("throttle")
 		sim.in_brake = Input.is_action_pressed("brake")
-		sim.in_steer = Input.get_axis("left", "right")
-		sim.in_vent = Input.is_action_pressed("vent")
-		if Input.is_action_just_pressed("shovel"):
-			sim.in_shovel = true
+		if Input.is_action_just_pressed("left"):
+			sim.in_lane = -1
+		elif Input.is_action_just_pressed("right"):
+			sim.in_lane = 1
+		sim.in_whistle = Input.is_action_pressed("whistle")
 		for i in 3:
 			if Input.is_action_just_pressed("dev%d" % (i + 1)):
 				sim.in_device[i] = true
@@ -502,6 +539,10 @@ func _handle_events() -> void:
 				_toast("目标完成：在观众区腾空 +20", Pal.OK)
 			"rocket":
 				_toast("火箭点火！", Pal.COPPER)
+			"charge":
+				_toast("冲撞！", Pal.COPPER)
+			"wall":
+				_toast("撞墙！", Pal.DANGER)
 			"msg":
 				_toast(e["text"], Pal.INK_SOFT)
 	sim.events.clear()
@@ -537,7 +578,7 @@ func _update_camera(dt: float, s: float, lat: float, y: float) -> void:
 	var car_pos := track.world_pos(s, lat, y)
 	var ground_y := track.height_at(s)
 	var target := Vector3(car_pos.x, ground_y, car_pos.z)
-	camera.position = target - fwd * 13.0 + Vector3(0, 12.5, 0)
+	camera.position = target - fwd * 14.0 + Vector3(0, 13.5, 0)
 	camera.look_at(target + fwd * 9.0, Vector3.UP)
 
 
@@ -561,9 +602,17 @@ func _refresh_panels() -> void:
 		dc.queue_redraw()
 	if sim:
 		gauge.pressure = sim.pressure
-		gauge.coal = sim.coal
 		gauge.over = sim.over_timer
-		coal_bar.value = sim.coal
+		var turn := sim.next_sharp_turn(70.0)
+		if sim.skid > 0.5:
+			turn_label.text = "甩尾！太快了，踩 S！"
+		elif not turn.is_empty():
+			if turn[0] < 2.0:
+				turn_label.text = "弯道中 · 建议 %d km/h 以下" % int(turn[1] * 3.6)
+			else:
+				turn_label.text = "前方急弯 %d 米 · 建议 %d km/h 以下" % [int(turn[0]), int(turn[1] * 3.6)]
+		else:
+			turn_label.text = ""
 		speed_label.text = "%d km/h" % int(sim.speed_kmh())
 		crowd_bar.value = sim.crowd
 		tips_label.text = "观众打赏：%d 金币" % int(sim.tips)
@@ -602,36 +651,40 @@ func _fmt_time(t: float) -> String:
 
 
 # ===================================================================== 测试工具
-## 简单的自动驾驶：沿路中间开，看到前方木箱就绕开，压力低就铲煤，高就泄压。
-func _autopilot(dt: float) -> void:
-	# 在几条候选路线里挑一条前方 30 米内最不会撞到木箱的
-	var best := sim.lat
+## 简单的自动驾驶：挑最不会撞箱的车道，急弯前刹车，压力高就用装置或拉汽笛。
+func _autopilot(_dt: float) -> void:
+	var best := sim.lane
 	var best_cost := INF
-	for cand in [-4.0, -2.0, 0.0, 2.0, 4.0, sim.lat]:
-		var cost := absf(cand - sim.lat) * 0.3
+	for li in sim.lanes.size():
+		var cand: float = sim.lanes[li]
+		var cost := absf(li - sim.lane) * 2.0
 		for o in track.obstacles:
 			if not o["alive"]:
 				continue
 			var ds: float = o["s"] - sim.s
-			if ds > -1.0 and ds < 30.0 and absf(o["lat"] - cand) < 2.4:
-				cost += 30.0 - ds
+			if ds > -1.0 and ds < 35.0 and absf(o["lat"] - cand) < 1.6:
+				cost += 40.0 - ds
 		if cost < best_cost:
 			best_cost = cost
-			best = cand
-	var target := clampf(best, -4.2, 4.2)
-	var desired := clampf((target - sim.lat) * 0.2, -0.45, 0.45)
-	sim.in_steer = clampf((desired - sim.psi) * 5.0, -1.0, 1.0)
-	if sim.devices[0]["id"] == "spring" and track.in_crowd_zone(sim.s) and sim.grounded and not sim.crowd_air_done:
-		sim.in_device[0] = true
-	sim.in_throttle = true
-	sim.in_brake = false
-	ap_shovel_t -= dt
-	if sim.pressure < 75.0 and ap_shovel_t <= 0.0:
-		sim.in_shovel = true
-		ap_shovel_t = 0.18
-	sim.in_vent = sim.pressure > 96.0
-	if sim.devices[0]["id"] == "rocket" and sim.pressure > 70.0 and sim.devices[0]["heat"] < 20.0:
-		sim.in_device[0] = true
+			best = li
+	if best != sim.lane:
+		sim.in_lane = signi(best - sim.lane)
+	var turn := sim.next_sharp_turn(40.0)
+	var slow: bool = not turn.is_empty() and sim.speed > turn[1] * 0.95
+	sim.in_throttle = not slow
+	sim.in_brake = slow
+	sim.in_whistle = sim.pressure > 95.0
+	for i in sim.devices.size():
+		var d: Dictionary = sim.devices[i]
+		if d["heat"] > 10.0:
+			continue
+		match d["id"]:
+			"spring":
+				if track.in_crowd_zone(sim.s) and sim.grounded and not sim.crowd_air_done:
+					sim.in_device[i] = true
+			"rocket":
+				if sim.pressure > 70.0 and not slow and sim.next_sharp_turn(70.0).is_empty():
+					sim.in_device[i] = true
 
 
 func _check_screenshot() -> void:

@@ -8,7 +8,7 @@ const STEP := 1.0
 var points := PackedVector2Array()     # 平面位置 (x, z)
 var headings := PackedFloat32Array()   # 朝向角，0 = 朝 -Z（北），向右转为正
 var length := 0.0
-var width := 11.0
+var width := 14.0
 var height_keys: Array = []            # [[s, h], ...]，按 s 递增
 var surfaces: Array = []               # [{from, to, type}]
 var crowd_zones: Array = []            # [{from, to}]

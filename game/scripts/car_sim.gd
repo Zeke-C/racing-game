@@ -2,24 +2,32 @@ class_name CarSim
 extends RefCounted
 ## 车辆模拟（纯逻辑，不含画面）：驾驶、锅炉、零件耐久、装置、观众热度。
 ## 每帧由 main.gd 设置输入后调用 step(dt)，事件放进 events 供画面和 HUD 读取。
+##
+## 操作模型（v0.6）：
+## - 方向盘自动沿路走；玩家用 A/D 换车道、W/S 控制速度
+## - 锅炉压力自己往上涨，用装置把它“花掉”；满了不花就爆缸
+## - 空格 = 拉汽笛：放掉蒸汽，观众喜欢（在观众区效果加倍）
 
 const G := 20.0
 const MAX_PRESSURE := 100.0
-const RED_LINE := 130.0
+const RED_LINE := 120.0
+const LANE_W := 3.5
 
 # ---------- 输入（每帧由外部设置） ----------
 var in_throttle := false
 var in_brake := false
-var in_steer := 0.0
-var in_shovel := false          # 本帧按下（连打）
-var in_vent := false            # 按住
+var in_lane := 0                # 本帧换车道：-1 左 / +1 右
+var in_whistle := false         # 按住
 var in_device := [false, false, false]   # 本帧按下
 
 # ---------- 状态 ----------
 var track: Track
 var s := 0.0
 var lat := 0.0
-var psi := 0.0                  # 相对赛道方向的偏角（向右为正）
+var lane := 0                   # 车道编号，0 = 最左
+var lanes: Array = []           # 每条车道的横向位置
+var psi := 0.0                  # 车头相对赛道方向的偏角（画面用）
+var steer_visual := 0.0
 var speed := 0.0
 var y := 0.0
 var vy := 0.0
@@ -28,12 +36,13 @@ var air_time := 0.0
 var air_in_crowd := false
 var prev_slope := 0.0
 var wheel_spin := 0.0
+var skid := 0.0                 # 弯道太快时 > 0
 
-var coal := 50.0
-var pressure := 55.0
+var pressure := 60.0
 var over_timer := 0.0
 var stall := 0.0
 var boost := 0.0
+var whistling := false
 var wall_cd := 0.0
 var cobble_wear := 0.0
 
@@ -54,16 +63,22 @@ var events: Array = []          # [{type, ...}]
 
 const DEVICE_DEFS := {
 	"rocket": {"name": "小火箭", "op": "点按", "max": 3, "desc": "2 秒加速，耗 30 蒸汽"},
-	"spring": {"name": "弹簧跳板", "op": "点按", "max": 3, "desc": "原地弹起，耗 12 蒸汽"},
-	"ram": {"name": "铁撞角", "op": "被动", "max": 4, "desc": "撞开木箱不减速"},
+	"spring": {"name": "弹簧跳板", "op": "点按", "max": 3, "desc": "原地弹起，耗 20 蒸汽"},
+	"ram": {"name": "铁撞角", "op": "点按", "max": 4, "desc": "被动撞箱；按下冲撞 1 秒，耗 15"},
 }
 
 
-func _init(t: Track, start_s: float, starting_device: String) -> void:
+func _init(t: Track, start_s: float, starting_devices: Array) -> void:
 	track = t
 	s = start_s
 	y = track.height_at(s)
-	add_device(starting_device)
+	var n := int(track.width / LANE_W)
+	for i in n:
+		lanes.append(-LANE_W * (n - 1) * 0.5 + LANE_W * i)
+	lane = n / 2
+	lat = lanes[lane]
+	for id in starting_devices:
+		add_device(id)
 
 
 func add_device(id: String) -> void:
@@ -134,6 +149,30 @@ func speed_kmh() -> float:
 	return absf(speed) * 3.6
 
 
+func top_speed() -> float:
+	return 24.0 * (0.55 + 0.45 * eff(parts["wheels"])) * (0.9 + 0.1 * eff(parts["chassis"]))
+
+
+## 弯道安全速度（m/s）：弯越急、轮子越差，安全速度越低
+func safe_speed_at(at_s: float) -> float:
+	var k := absf(track.heading_at(at_s + 4.0) - track.heading_at(at_s - 4.0)) / 8.0
+	if k < 0.004:
+		return 999.0
+	var grip := 7.5 * (0.6 + 0.4 * eff(parts["wheels"]))
+	return sqrt(grip / k)
+
+
+## 前方最近的急弯：返回 [距离, 安全速度]，没有就返回 []
+func next_sharp_turn(look: float = 60.0) -> Array:
+	var d := 0.0
+	while d < look:
+		var v := safe_speed_at(s + d)
+		if v < top_speed() * 0.9:
+			return [d, v]
+		d += 2.0
+	return []
+
+
 # =====================================================================
 func step(dt: float) -> void:
 	_step_boiler(dt)
@@ -142,23 +181,21 @@ func step(dt: float) -> void:
 	_step_vertical(dt)
 	_step_obstacles()
 	_step_crowd(dt)
-	in_shovel = false
+	in_lane = 0
 	in_device = [false, false, false]
 
 
 func _step_boiler(dt: float) -> void:
-	coal = maxf(0.0, coal - 6.0 * dt)
-	if in_shovel:
-		coal = minf(100.0, coal + 9.0)
-	pressure += coal * 0.32 * eff(parts["boiler"]) * dt
-	if in_vent:
-		pressure -= 45.0 * dt
-	if in_throttle and stall <= 0.0:
-		pressure -= 12.0 * dt
+	# 压力自己往上涨（像烧水壶），锅炉坏了涨得慢
+	pressure += 11.0 * eff(parts["boiler"]) * dt
+	whistling = in_whistle and pressure > 2.0
+	if whistling:
+		pressure -= 55.0 * dt
+		add_crowd(9.0 * dt)
 	pressure = clampf(pressure, 0.0, RED_LINE)
-	if pressure > MAX_PRESSURE:
+	if pressure >= MAX_PRESSURE:
 		over_timer += dt
-		if over_timer > 1.5:
+		if over_timer > 2.5:
 			_explode()
 	else:
 		over_timer = maxf(0.0, over_timer - dt * 2.0)
@@ -167,8 +204,7 @@ func _step_boiler(dt: float) -> void:
 
 func _explode() -> void:
 	over_timer = 0.0
-	pressure = 25.0
-	coal = 10.0
+	pressure = 20.0
 	stall = 1.6
 	explosions += 1
 	speed *= 0.6
@@ -177,26 +213,30 @@ func _explode() -> void:
 	damage("boiler", 1, "爆缸")
 
 
+func _spend(amount: float) -> bool:
+	if pressure < amount:
+		events.append({"type": "msg", "text": "蒸汽不够！等压力涨回来"})
+		return false
+	pressure -= amount
+	return true
+
+
 func _use_device(d: Dictionary) -> void:
 	if d["dur"] <= 0:
 		events.append({"type": "msg", "text": "%s 已损坏，无法使用" % d["name"]})
 		return
 	match d["id"]:
 		"rocket":
-			if pressure < 30.0:
-				events.append({"type": "msg", "text": "蒸汽不够！快铲煤"})
+			if not _spend(30.0):
 				return
-			pressure -= 30.0
 			boost = 2.0
 			events.append({"type": "rocket"})
 			_heat_check(d, 60.0)
 		"spring":
 			if not grounded:
 				return
-			if pressure < 12.0:
-				events.append({"type": "msg", "text": "蒸汽不够！快铲煤"})
+			if not _spend(20.0):
 				return
-			pressure -= 12.0
 			grounded = false
 			vy = 9.0
 			air_time = 0.0
@@ -204,7 +244,11 @@ func _use_device(d: Dictionary) -> void:
 			events.append({"type": "jump"})
 			_heat_check(d, 40.0)
 		"ram":
-			events.append({"type": "msg", "text": "铁撞角是被动装置，直接撞过去就行"})
+			if not _spend(15.0):
+				return
+			boost = maxf(boost, 1.0)
+			events.append({"type": "charge"})
+			_heat_check(d, 50.0)
 
 
 ## 装置过热还硬用 → 50% 几率受损
@@ -224,54 +268,62 @@ func _step_devices(dt: float) -> void:
 
 
 func _step_drive(dt: float) -> void:
-	var wheels := eff(parts["wheels"])
 	var susp := eff(parts["suspension"])
-	var top := 24.0 * (0.55 + 0.45 * wheels) * (0.9 + 0.1 * eff(parts["chassis"]))
+	var top := top_speed()
 	var surf := track.surface_at(s)
 	if surf == "cobble":
 		top *= lerpf(0.72, 0.95, susp)
-	var power := 1.0 if pressure > 8.0 else 0.25
-	if stall > 0.0:
-		power = 0.0
+	var power := 0.0 if stall > 0.0 else 1.0
 
 	var a := 0.0
 	if in_throttle:
 		if speed < top:
-			a += 11.0 * power * (1.0 - maxf(speed, 0.0) / top) + 2.0 * power
-		else:
-			a -= (speed - top) * 1.5
-	if boost > 0.0:
-		a += 20.0 if speed < top + 10.0 else 0.0
+			a += (11.0 * (1.0 - maxf(speed, 0.0) / top) + 2.0) * power
+	if boost > 0.0 and speed < top + 10.0:
+		a += 20.0
 	if in_brake:
-		if speed > 0.5:
-			a -= 24.0
-		elif speed > -5.0:
-			a -= 5.0
+		a -= 22.0 if speed > 0.5 else 0.0
 	if not in_throttle and not in_brake and boost <= 0.0:
-		a -= signf(speed) * (2.5 + 0.01 * speed * speed)
+		a -= signf(speed) * (1.5 + 0.01 * speed * speed)
 	if speed > top + (10.0 if boost > 0.0 else 0.0):
 		a -= (speed - top) * 0.8
 	if grounded:
 		a -= G * prev_slope * 0.5
-	speed += a * dt
-	if not in_throttle and not in_brake and absf(speed) < 0.3:
-		speed = 0.0
+	speed = maxf(0.0, speed + a * dt)
 
-	# 转向（只在地面上有效）
-	if grounded and absf(speed) > 0.3:
-		var rate := 1.9 * (0.6 + 0.4 * wheels) * clampf(1.25 - absf(speed) / 40.0, 0.55, 1.0)
-		psi += in_steer * rate * dt * signf(speed) * minf(1.0, absf(speed) / 4.0)
-		if absf(in_steer) < 0.1:
-			psi = move_toward(psi, 0.0, 0.25 * dt)
-	psi = clampf(psi, -1.2, 1.2)
+	# 换车道（自动方向盘）
+	if in_lane != 0 and grounded:
+		lane = clampi(lane + in_lane, 0, lanes.size() - 1)
+	var target: float = lanes[lane]
 
-	# 前进 + 赛道弯曲
-	var h0 := track.heading_at(s)
-	s += speed * cos(psi) * dt
-	lat += speed * sin(psi) * dt
+	# 弯道太快 → 甩尾，被甩向弯道外侧
+	var safe := safe_speed_at(s)
+	var turn_dir := signf(track.heading_at(s + 4.0) - track.heading_at(s - 4.0))
+	skid = maxf(0.0, speed - safe) if grounded else 0.0
+	var lat_v := clampf((target - lat) * 5.0, -7.0, 7.0)
+	if skid > 0.0:
+		lat_v -= turn_dir * skid * 1.6
+		speed -= skid * 1.2 * dt
+	s += speed * dt
+	lat += lat_v * dt
 	s = clampf(s, 0.0, track.length - 0.01)
-	psi -= track.heading_at(s) - h0
-	wheel_spin += speed * dt / 0.55
+	psi = atan2(lat_v, maxf(speed, 3.0)) * 0.8 + (turn_dir * minf(skid, 6.0) * 0.06)
+	steer_visual = clampf(lat_v / 5.0, -1.0, 1.0)
+	wheel_spin += speed * dt / 0.45
+	if skid > 1.5 and Engine.get_process_frames() % 20 == 0:
+		events.append({"type": "skid"})
+
+	# 被甩到路边 → 撞墙
+	wall_cd = maxf(0.0, wall_cd - dt)
+	var half := track.width * 0.5 - 0.9
+	if absf(lat) > half:
+		lat = half * signf(lat)
+		lane = 0 if lat < 0.0 else lanes.size() - 1
+		if wall_cd <= 0.0:
+			wall_cd = 1.0
+			speed *= 0.6
+			events.append({"type": "wall"})
+			damage("wheels", 1, "弯道太快撞墙")
 
 	# 石板路高速行驶会磨损轮子
 	if surf == "cobble" and grounded and speed > 17.0:
@@ -280,22 +332,6 @@ func _step_drive(dt: float) -> void:
 			cobble_wear = 0.0
 			damage("wheels", 1, "石板路颠簸")
 
-	# 撞墙
-	wall_cd = maxf(0.0, wall_cd - dt)
-	var half := track.width * 0.5 - 1.0
-	if absf(lat) > half:
-		var side := signf(lat)
-		lat = half * side
-		var impact := speed * sin(psi) * side
-		if impact > 0.0:
-			psi = -psi * 0.3
-			if impact > 3.0:
-				speed *= 0.75
-				events.append({"type": "wall"})
-			if impact > 7.0 and wall_cd <= 0.0:
-				wall_cd = 1.0
-				damage("wheels", 1, "撞墙")
-
 
 func _step_vertical(dt: float) -> void:
 	var h := track.height_at(s)
@@ -303,10 +339,9 @@ func _step_vertical(dt: float) -> void:
 	if grounded:
 		# 路面往下弯得比重力还快（坡顶、跳台边缘）→ 飞起来。与帧率无关。
 		var bend := track.slope_at(s + 0.5) - track.slope_at(s - 0.5)
-		var v := speed * cos(psi)
-		if v > 6.0 and -bend * v * v > G:
+		if speed > 6.0 and -bend * speed * speed > G:
 			grounded = false
-			vy = v * track.slope_at(s - 0.4)
+			vy = speed * track.slope_at(s - 0.4)
 			air_time = 0.0
 			air_in_crowd = false
 		else:
@@ -353,10 +388,10 @@ func _step_obstacles() -> void:
 		if ds < -2.0 or ds > 2.0:
 			continue
 		var dl: float = absf(o["lat"] - lat)
-		if absf(ds) < 1.8 and dl < 1.7 and y - h < 1.2:
+		if absf(ds) < 1.5 and dl < 1.4 and y - h < 1.1:
 			o["alive"] = false
 			if has_working("ram"):
-				speed *= 0.92
+				speed *= 0.92 if boost <= 0.0 else 1.0
 				add_crowd(6.0)
 				events.append({"type": "smash", "s": o["s"], "lat": o["lat"]})
 			else:
@@ -366,7 +401,7 @@ func _step_obstacles() -> void:
 				damage("chassis", 1, "撞到木箱")
 		elif ds < 0.0 and not o.get("passed", false):
 			o["passed"] = true
-			if dl < 3.2 and speed > 12.0:
+			if dl < 2.8 and speed > 12.0:
 				add_crowd(8.0)
 				events.append({"type": "near_miss"})
 
