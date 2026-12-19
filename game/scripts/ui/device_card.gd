@@ -6,6 +6,7 @@ var key := "J"
 var device: Dictionary = {}
 var font: Font
 var flash := 0.0
+var locked := false
 
 
 func _draw() -> void:
@@ -21,7 +22,7 @@ func _draw() -> void:
 		draw_string(font, kc.position + Vector2(0, 38), key, HORIZONTAL_ALIGNMENT_CENTER, 52, 30, Pal.PARCHMENT)
 	if empty:
 		if font:
-			draw_string(font, Vector2(72, 40), "（空槽）", HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Pal.INK_SOFT)
+			draw_string(font, Vector2(72, 40), "（需要更好的底盘）" if locked else "（空槽）", HORIZONTAL_ALIGNMENT_LEFT, -1, 16 if locked else 18, Pal.INK_SOFT)
 		return
 	var broken: bool = device["dur"] <= 0
 	if font:

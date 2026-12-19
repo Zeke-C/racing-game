@@ -19,7 +19,8 @@ var ghost := false             # 对手车：不撞箱、不管锅炉、不算�
 var speed_mult := 1.0
 var auto_drive := true          # 自动往前开（结束时关掉，车会慢慢停下）
 var in_whistle := false         # 按住
-var in_device := [false, false, false]   # 本帧按下
+var in_device := [false, false, false, false, false]   # 本帧按下
+var in_held := [false, false, false, false, false]     # 按住中
 
 # ---------- 状态 ----------
 var track: Track
@@ -53,20 +54,17 @@ var explosions := 0
 var crowd_air_done := false
 
 var parts := {
-	"boiler": {"name": "基础锅炉", "dur": 3, "max": 3},
-	"wheels": {"name": "木轮", "dur": 3, "max": 3},
-	"suspension": {"name": "基础弹簧", "dur": 3, "max": 3},
-	"chassis": {"name": "木底盘", "dur": 3, "max": 3},
+	"boiler": PartsDB.make("boiler_basic"),
+	"wheels": PartsDB.make("wheels_wood"),
+	"suspension": PartsDB.make("susp_basic"),
+	"chassis": PartsDB.make("chassis_wood"),
 }
+var gliding := false
+var repair_t := 0.0
+var repairs_left := 2
+var firework_t := 0.0
 var devices: Array = []         # [{id, name, op, dur, max, heat}]
 var events: Array = []          # [{type, ...}]
-
-const DEVICE_DEFS := {
-	"rocket": {"name": "小火箭", "op": "点按", "max": 3, "desc": "2 秒加速，耗 30 蒸汽"},
-	"spring": {"name": "弹簧跳板", "op": "点按", "max": 3, "desc": "原地弹起，耗 20 蒸汽"},
-	"ram": {"name": "铁撞角", "op": "点按", "max": 4, "desc": "被动撞箱；按下冲撞 1 秒，耗 15"},
-}
-
 
 func _init(t: Track, start_s: float, starting_devices: Array) -> void:
 	track = t
@@ -78,9 +76,23 @@ func _init(t: Track, start_s: float, starting_devices: Array) -> void:
 
 
 func add_device(id: String) -> void:
-	var d: Dictionary = DEVICE_DEFS[id]
-	devices.append({"id": id, "name": d["name"], "op": d["op"], "desc": d["desc"],
-		"dur": d["max"], "max": d["max"], "heat": 0.0})
+	devices.append(PartsDB.make(id))
+
+
+## 用车库里的配置建车（零件的损坏会带到下一段）
+func load_loadout(lo: Dictionary) -> void:
+	parts = (lo["parts"] as Dictionary).duplicate(true)
+	devices = (lo["devices"] as Array).duplicate(true)
+	for d in devices:
+		d["heat"] = 0.0
+
+
+func pid(slot: String) -> String:
+	return parts[slot]["id"]
+
+
+func device_slots() -> int:
+	return int(PartsDB.info(pid("chassis"))["slots"])
 
 
 func has_working(id: String) -> bool:
@@ -146,7 +158,14 @@ func speed_kmh() -> float:
 
 
 func top_speed() -> float:
-	return 24.0 * speed_mult * (0.55 + 0.45 * eff(parts["wheels"])) * (0.9 + 0.1 * eff(parts["chassis"]))
+	var m := 1.0
+	match pid("boiler"):
+		"boiler_high": m *= 1.08
+	match pid("wheels"):
+		"wheels_bigfoot": m *= 0.95
+	match pid("chassis"):
+		"chassis_iron": m *= 0.97
+	return 24.0 * speed_mult * m * (0.55 + 0.45 * eff(parts["wheels"])) * (0.9 + 0.1 * eff(parts["chassis"]))
 
 
 ## 弯道安全速度（m/s）：弯越急、轮子越差，安全速度越低
@@ -155,6 +174,10 @@ func safe_speed_at(at_s: float) -> float:
 	if k < 0.004:
 		return 999.0
 	var grip := 7.5 * (0.6 + 0.4 * eff(parts["wheels"]))
+	if pid("wheels") == "wheels_wide":
+		grip *= 1.44   # 安全速度 +20%
+	elif pid("wheels") == "wheels_bigfoot":
+		grip *= 0.9
 	return sqrt(grip / k)
 
 
@@ -175,7 +198,7 @@ func step(dt: float) -> void:
 		_step_devices(dt)
 		_step_drive(dt)
 		_step_vertical(dt)
-		in_device = [false, false, false]
+		in_device = [false, false, false, false, false]
 		events.clear()
 		return
 	_step_boiler(dt)
@@ -184,12 +207,18 @@ func step(dt: float) -> void:
 	_step_vertical(dt)
 	_step_obstacles()
 	_step_crowd(dt)
-	in_device = [false, false, false]
+	in_device = [false, false, false, false, false]
 
 
 func _step_boiler(dt: float) -> void:
 	# 压力自己往上涨（像烧水壶），锅炉坏了涨得慢
-	pressure += 11.0 * eff(parts["boiler"]) * dt
+	var regen := 11.0 * eff(parts["boiler"])
+	if pid("boiler") == "boiler_high":
+		regen *= 1.4
+	for i in devices.size():
+		if devices[i]["id"] == "coal_feeder" and devices[i]["dur"] > 0 and i < in_held.size() and in_held[i]:
+			regen *= 2.5
+	pressure += regen * dt
 	whistling = in_whistle and pressure > 2.0
 	if whistling:
 		pressure -= 55.0 * dt
@@ -197,7 +226,11 @@ func _step_boiler(dt: float) -> void:
 	pressure = clampf(pressure, 0.0, RED_LINE)
 	if pressure >= MAX_PRESSURE:
 		over_timer += dt
-		if over_timer > 2.5:
+		var hold := 2.5
+		match pid("boiler"):
+			"boiler_big": hold = 4.0
+			"boiler_high": hold = 1.8
+		if over_timer > hold:
 			_explode()
 	else:
 		over_timer = maxf(0.0, over_timer - dt * 2.0)
@@ -240,7 +273,7 @@ func _use_device(d: Dictionary) -> void:
 			if not _spend(20.0):
 				return
 			grounded = false
-			vy = 9.0
+			vy = 9.0 * (1.15 if pid("chassis") == "chassis_alu" else 1.0)
 			air_time = 0.0
 			air_in_crowd = false
 			events.append({"type": "jump"})
@@ -251,6 +284,37 @@ func _use_device(d: Dictionary) -> void:
 			boost = maxf(boost, 1.0)
 			events.append({"type": "charge"})
 			_heat_check(d, 50.0)
+		"firework":
+			if not _spend(10.0):
+				return
+			firework_t = 2.5
+			add_crowd(25.0)
+			events.append({"type": "firework"})
+			_heat_check(d, 55.0)
+		"water_cooler":
+			for o in devices:
+				o["heat"] = 0.0
+			pressure = maxf(0.0, pressure - 25.0)
+			events.append({"type": "msg", "text": "喷水降温！"})
+			_heat_check(d, 70.0)
+		"repair_kit":
+			if repairs_left <= 0:
+				events.append({"type": "msg", "text": "工具箱用完了"})
+				return
+			var worst := ""
+			var worst_r := 2.0
+			for k in parts:
+				var r: float = float(parts[k]["dur"]) / parts[k]["max"]
+				if r < worst_r:
+					worst_r = r
+					worst = k
+			if worst == "" or worst_r >= 1.0:
+				events.append({"type": "msg", "text": "零件都好好的，不用修"})
+				return
+			repairs_left -= 1
+			repair_t = 1.5
+			parts[worst]["dur"] += 1
+			events.append({"type": "msg", "text": "停车修理：%s +1" % parts[worst]["name"]})
 
 
 ## 装置过热还硬用 → 50% 几率受损
@@ -261,12 +325,33 @@ func _heat_check(d: Dictionary, add: float) -> void:
 
 
 func _step_devices(dt: float) -> void:
+	gliding = false
 	for i in devices.size():
 		var d: Dictionary = devices[i]
 		d["heat"] = maxf(0.0, d["heat"] - 18.0 * dt)
 		if i < in_device.size() and in_device[i]:
 			_use_device(d)
+		var held: bool = i < in_held.size() and in_held[i] and d["dur"] > 0
+		if not held:
+			continue
+		match d["id"]:
+			"big_rocket":
+				if pressure > 2.0:
+					pressure -= 28.0 * dt
+					boost = maxf(boost, 0.15)
+					d["heat"] = minf(100.0, d["heat"] + 30.0 * dt)
+					if d["heat"] >= 99.0:
+						damage_device(d, "过热")
+						d["heat"] = 60.0
+			"glider":
+				if grounded:
+					if speed > 8.0 and in_device[i]:
+						damage_device(d, "在地上张开被刮破")
+				else:
+					gliding = true
 	boost = maxf(0.0, boost - dt)
+	firework_t = maxf(0.0, firework_t - dt)
+	repair_t = maxf(0.0, repair_t - dt)
 
 
 func _step_drive(dt: float) -> void:
@@ -275,7 +360,9 @@ func _step_drive(dt: float) -> void:
 	var surf := track.surface_at(s)
 	if surf == "cobble":
 		top *= lerpf(0.72, 0.95, susp)
-	var power := 0.0 if stall > 0.0 else 1.0
+	if pid("wheels") == "wheels_bigfoot" or pid("suspension") == "susp_hydraulic":
+		top = top_speed()   # 石板路不减速
+	var power := 0.0 if stall > 0.0 or repair_t > 0.0 else 1.0
 
 	# 自动驾驶速度：平常全速，前方有急弯就提前减速到安全速度
 	var target_v := top if auto_drive else 0.0
@@ -297,6 +384,8 @@ func _step_drive(dt: float) -> void:
 	if grounded:
 		a -= G * prev_slope * 0.5
 	speed = maxf(0.0, speed + a * dt)
+	if repair_t > 0.0:
+		speed = move_toward(speed, 0.0, 30.0 * dt)
 
 	# 左右移动：按住就慢慢加速横移，放开就慢慢停下（平滑，不会一下子跳过去）
 	var want := in_steer * 6.0 if grounded else lat_vel
@@ -354,7 +443,7 @@ func _step_vertical(dt: float) -> void:
 			y = h
 			prev_slope = slope
 	if not grounded:
-		vy -= G * dt
+		vy -= G * dt * (0.35 if gliding and vy < 0.0 else 1.0)
 		y += vy * dt
 		air_time += dt
 		if track.in_crowd_zone(s) and air_time > 0.3:
@@ -369,6 +458,9 @@ func _land(h: float, slope: float) -> void:
 	grounded = true
 	prev_slope = slope
 	var limit := 13.0 * (0.7 + 0.5 * eff(parts["suspension"]))
+	match pid("suspension"):
+		"susp_strong": limit *= 1.3
+		"susp_hydraulic": limit *= 2.0
 	if air_time > 0.25:
 		events.append({"type": "land", "air": air_time})
 		add_crowd(air_time * 18.0)
@@ -401,10 +493,13 @@ func _step_obstacles() -> void:
 				add_crowd(6.0)
 				events.append({"type": "smash", "s": o["s"], "lat": o["lat"]})
 			else:
-				speed *= 0.35
+				speed *= 0.7 if pid("wheels") == "wheels_bigfoot" else 0.35
 				crates_hit += 1
 				events.append({"type": "crash", "s": o["s"], "lat": o["lat"]})
-				damage("chassis", 1, "撞到木箱")
+				if pid("wheels") == "wheels_bigfoot":
+					damage("wheels", 1, "压过木箱")
+				else:
+					damage("chassis", 1, "撞到木箱")
 		elif ds < 0.0 and not o.get("passed", false):
 			o["passed"] = true
 			if dl < 2.8 and speed > 12.0:

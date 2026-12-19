@@ -19,10 +19,11 @@ func _draw() -> void:
 		_row(y, slot[1], p)
 		y += 34
 	y += 8
-	draw_string(font, Vector2(0, y + 18), "装置槽（%d / 3）" % sim.devices.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Pal.INK_SOFT)
+	var n := sim.device_slots()
+	draw_string(font, Vector2(0, y + 18), "装置槽（%d / %d）" % [sim.devices.size(), n], HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Pal.INK_SOFT)
 	y += 30
-	var keys := ["J", "K", "L"]
-	for i in 3:
+	var keys := ["J", "K", "L", "U", "I"]
+	for i in n:
 		if i < sim.devices.size():
 			_row(y, keys[i], sim.devices[i])
 		else:

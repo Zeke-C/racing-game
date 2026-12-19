@@ -15,6 +15,12 @@ const DEFAULT_MOUNTS := {
 	"ram": Vector3(0, 0.8, -1.95),
 	"spring": Vector3(0, 0.35, 0),
 	"whistle": Vector3(0.45, 2.3, 0.4),
+	"big_rocket": Vector3(0, 1.75, 2.0),
+	"glider": Vector3(0, 1.3, 0.3),
+	"firework": Vector3(-0.85, 1.35, 1.1),
+	"coal_feeder": Vector3(0.75, 1.4, 0.95),
+	"water_cooler": Vector3(-0.75, 1.4, 0.4),
+	"repair_kit": Vector3(0.62, 1.3, -1.25),
 }
 const WHEEL_KEYS := ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"]
 
@@ -28,13 +34,18 @@ var smoke: CPUParticles3D
 var flame: CPUParticles3D
 var burst: CPUParticles3D
 var whistle: CPUParticles3D
+var sparks: CPUParticles3D
 
 
 var body_color := Pal.PLAYER
 var number := 2
 
 
-func setup(device_ids: Array, color: Color = Pal.PLAYER, num: int = 2) -> void:
+var fixed := {}     # 固定槽零件 id：{"boiler": "boiler_big", ...}
+
+
+func setup(device_ids: Array, color: Color = Pal.PLAYER, num: int = 2, fixed_ids: Dictionary = {}) -> void:
+	fixed = fixed_ids
 	body_color = color
 	number = num
 	scale = Vector3.ONE * 0.8
@@ -130,6 +141,15 @@ func setup(device_ids: Array, color: Color = Pal.PLAYER, num: int = 2) -> void:
 	whistle.direction = Vector3(1, 1, 0)
 	whistle.initial_velocity_min = 5.0
 	whistle.initial_velocity_max = 8.0
+	sparks = _particles(Color("ffd23f"), mounts["firework"] + Vector3(0, 0.4, 0), 0.25)
+	sparks.emitting = false
+	sparks.amount = 60
+	sparks.spread = 50.0
+	sparks.initial_velocity_min = 6.0
+	sparks.initial_velocity_max = 11.0
+	sparks.gravity = Vector3(0, -6, 0)
+	sparks.color_ramp = null
+	sparks.color = Color("ffb030")
 	burst = _particles(Color("e0742c"), mounts["boiler"] + Vector3(0, 1.0, 0), 0.6)
 	burst.emitting = false
 	burst.one_shot = true
@@ -143,7 +163,11 @@ func setup(device_ids: Array, color: Color = Pal.PLAYER, num: int = 2) -> void:
 # ===================================================================== 方块代替品
 func _placeholder_body() -> void:
 	_mesh_box(Vector3(1.9, 0.6, 3.2), body_color, Vector3(0, 0.85, 0))          # 车身
-	_mesh_box(Vector3(2.0, 0.12, 3.3), Pal.BRASS, Vector3(0, 0.6, 0))           # 黄铜饰边
+	var trim := Pal.BRASS
+	match fixed.get("chassis", ""):
+		"chassis_iron": trim = Color("55524e")
+		"chassis_alu": trim = Color("c8ccd0")
+	_mesh_box(Vector3(2.0, 0.12, 3.3), trim, Vector3(0, 0.6, 0))                # 底盘饰边（颜色代表底盘种类）
 	_mesh_box(Vector3(1.5, 0.5, 0.9), Pal.WOOD, Vector3(0, 1.4, -0.6))          # 座位
 	_mesh_cyl(0.18, 0.18, 0.15, Pal.BRASS, Vector3(-0.6, 1.0, -1.65), 0.3).rotation.x = PI * 0.5
 	_mesh_cyl(0.18, 0.18, 0.15, Pal.BRASS, Vector3(0.6, 1.0, -1.65), 0.3).rotation.x = PI * 0.5
@@ -151,7 +175,12 @@ func _placeholder_body() -> void:
 
 func _placeholder_boiler() -> void:
 	var b: Vector3 = mounts["boiler"]
-	_mesh_cyl(0.55, 0.55, 1.4, Pal.BRASS, b + Vector3(0, 0.7, 0), 0.35)
+	var kind: String = fixed.get("boiler", "")
+	var r := 0.68 if kind == "boiler_big" else 0.55
+	var shell := Color("b8733a") if kind == "boiler_high" else Pal.BRASS
+	_mesh_cyl(r, r, 1.4, shell, b + Vector3(0, 0.7, 0), 0.35)
+	if kind == "boiler_high":
+		_mesh_cyl(r + 0.04, r + 0.04, 0.14, Pal.DANGER, b + Vector3(0, 0.7, 0), 0.4)
 	_mesh_cyl(0.6, 0.6, 0.12, Pal.COPPER, b + Vector3(0, 0.25, 0), 0.4)
 	_mesh_cyl(0.6, 0.6, 0.12, Pal.COPPER, b + Vector3(0, 1.15, 0), 0.4)
 	_mesh_cyl(0.16, 0.2, 1.1, Pal.IRON, b + Vector3(0, 1.9, 0), 0.6)
@@ -167,13 +196,14 @@ func _placeholder_driver() -> void:
 
 
 func _placeholder_wheel(parent: Node3D) -> void:
+	var kind: String = fixed.get("wheels", "")
 	var tire := MeshInstance3D.new()
 	var cm := CylinderMesh.new()
-	cm.top_radius = 0.55
-	cm.bottom_radius = 0.55
-	cm.height = 0.38
+	cm.top_radius = 0.75 if kind == "wheels_bigfoot" else 0.55
+	cm.bottom_radius = cm.top_radius
+	cm.height = 0.6 if kind in ["wheels_wide", "wheels_bigfoot"] else 0.38
 	tire.mesh = cm
-	tire.material_override = Pal.mat(Pal.WOOD)
+	tire.material_override = Pal.mat(Color("2a2522") if kind in ["wheels_wide", "wheels_bigfoot"] else Pal.WOOD)
 	tire.rotation.z = PI * 0.5
 	parent.add_child(tire)
 	var spoke := MeshInstance3D.new()
@@ -205,6 +235,31 @@ func _placeholder_device(id: String, holder: Node3D) -> void:
 					t.position = Vector3(x, -0.05 + i * 0.1, 0.0)
 					holder.add_child(t)
 			_mesh_box(Vector3(1.8, 0.08, 0.6), Pal.IRON, Vector3(0, -0.1, 0), holder)
+		"big_rocket":
+			for x in [-0.32, 0.32]:
+				var br := _mesh_cyl(0.26, 0.26, 1.6, Color("6b2a22"), Vector3(x, 0, 0), 0.5, holder)
+				br.rotation.x = PI * 0.5
+				var bn := _mesh_cyl(0.2, 0.32, 0.3, Pal.IRON, Vector3(x, 0, 0.9), 0.5, holder)
+				bn.rotation.x = PI * 0.5
+			_mesh_box(Vector3(1.0, 0.08, 0.5), Pal.BRASS, Vector3(0, 0.25, 0), holder)
+		"glider":
+			for side in [-1.0, 1.0]:
+				var wing := _mesh_box(Vector3(1.6, 0.06, 1.2), Color("e9dcb8"), Vector3(side * 1.65, 0.0, 0), holder)
+				wing.rotation.z = side * 0.15
+				_mesh_box(Vector3(1.6, 0.1, 0.08), Pal.WOOD, Vector3(side * 1.65, 0.05, -0.6), holder)
+		"firework":
+			for i in 3:
+				var tube := _mesh_cyl(0.08, 0.08, 0.6, [Pal.DANGER, Pal.BRASS, Pal.BLUEPRINT][i], Vector3(0, 0.1, -0.15 + i * 0.15), 0.5, holder)
+				tube.rotation.x = -0.4
+		"coal_feeder":
+			_mesh_box(Vector3(0.5, 0.45, 0.5), Pal.IRON, Vector3.ZERO, holder)
+			_mesh_box(Vector3(0.4, 0.1, 0.4), Color("1a1614"), Vector3(0, 0.25, 0), holder)
+		"water_cooler":
+			_mesh_cyl(0.22, 0.22, 0.6, Color("4a7a9a"), Vector3.ZERO, 0.4, holder)
+			_mesh_cyl(0.05, 0.05, 0.3, Pal.BRASS, Vector3(0, 0.4, 0), 0.4, holder)
+		"repair_kit":
+			_mesh_box(Vector3(0.5, 0.25, 0.3), Pal.DANGER, Vector3.ZERO, holder)
+			_mesh_box(Vector3(0.3, 0.06, 0.06), Pal.IRON, Vector3(0, 0.17, 0), holder)
 		"ram":
 			var w := MeshInstance3D.new()
 			var pm := PrismMesh.new()
@@ -301,7 +356,12 @@ func sync(sim: CarSim, track: Track) -> void:
 	steam.speed_scale = 0.5 + sim.pressure / 80.0
 	steam.emitting = sim.pressure > 5.0
 	smoke.emitting = sim.any_damaged()
-	flame.emitting = sim.boost > 0.0 and device_nodes.has("rocket") and not dropped.has("rocket")
+	var rocket_ok := (device_nodes.has("rocket") and not dropped.has("rocket")) or (device_nodes.has("big_rocket") and not dropped.has("big_rocket"))
+	flame.emitting = sim.boost > 0.0 and rocket_ok
+	sparks.emitting = sim.firework_t > 0.0
+	if device_nodes.has("glider") and not dropped.has("glider"):
+		var g: Node3D = device_nodes["glider"]
+		g.scale.x = lerpf(g.scale.x, 1.5 if sim.gliding else 1.0, 0.2)
 	whistle.emitting = sim.whistling
 	# 坏掉的装置从车上掉下来
 	for d in sim.devices:

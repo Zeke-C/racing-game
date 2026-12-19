@@ -138,7 +138,7 @@ func build(root: Node3D, t: Track, i: Dictionary, r: Dictionary, device_ids: Arr
 
 
 ## 开赛：建立对手的模拟
-func start() -> void:
+func start(career_rivals: Array = []) -> void:
 	player_finish = -1.0
 	last_place = 0
 	rec.clear()
@@ -146,11 +146,12 @@ func start() -> void:
 	replaying = false
 	replay_cd = 0.0
 	telescope.set_replay(false)
-	for rv in rivals:
+	for k in rivals.size():
+		var rv: Dictionary = rivals[k]
 		var d: Dictionary = rv["def"]
 		var s := CarSim.new(track, info["start_s"] + d["s_off"], [])
 		s.ghost = true
-		s.speed_mult = d["mult"]
+		s.speed_mult = career_rivals[k]["mult"] if k < career_rivals.size() else d["mult"]
 		s.lat = d["lat"]
 		rv["sim"] = s
 		rv["finish"] = -1.0

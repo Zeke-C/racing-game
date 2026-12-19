@@ -2,7 +2,7 @@ extends Node
 ## 主程序：画面布局（左：我的车 / 中：比赛 / 右：驾驶台）、比赛流程、HUD。
 ## 流程：选起始装置 → 倒数 → 比赛 → 结算（按 R 重来）
 
-enum State { SELECT, COUNTDOWN, RACE, RESULT }
+enum State { SELECT, COUNTDOWN, RACE, RESULT, GARAGE }
 
 const LEFT_W := 400
 const RIGHT_W := 400
@@ -21,6 +21,9 @@ var crate_nodes: Array = []
 var bc: Broadcast
 var was_whistling := false
 var placement := 1
+var career := {}
+var garage: Garage
+var career_races := 0      # 测试用：自动连跑几段
 
 var race_time := 0.0
 var countdown := 0.0
@@ -54,6 +57,7 @@ var autopilot := false
 var auto_pick: Array = []
 var shot_path := ""
 var shot_time := -1.0
+var shot_garage := ""
 var sim_accum := 0.0
 const SIM_DT := 1.0 / 120.0
 
@@ -73,7 +77,8 @@ func _setup_input() -> void:
 	var map := {
 				"left": [KEY_A, KEY_LEFT], "right": [KEY_D, KEY_RIGHT],
 		"whistle": [KEY_SPACE],
-		"dev1": [KEY_J], "dev2": [KEY_K], "dev3": [KEY_L],
+		"dev1": [KEY_J], "dev2": [KEY_K], "dev3": [KEY_L], "dev4": [KEY_U], "dev5": [KEY_I],
+		"garage": [KEY_G, KEY_ENTER],
 		"restart": [KEY_R], "style": [KEY_F2], "pick1": [KEY_1], "pick2": [KEY_2], "pick3": [KEY_3],
 	}
 	for action in map:
@@ -89,6 +94,10 @@ func _parse_args() -> void:
 	for a in OS.get_cmdline_user_args():
 		if a == "--showcase":
 			showcase = true
+		elif a.begins_with("--shot-garage="):
+			shot_garage = a.split("=")[1]
+		elif a.begins_with("--career="):
+			career_races = int(a.split("=")[1])
 		elif a.begins_with("--style="):
 			style = int(a.split("=")[1])
 		elif a == "--autopilot":
@@ -177,7 +186,7 @@ func _build_ui() -> void:
 	lv.add_child(blueprint)
 	parts_list = PartsList.new()
 	parts_list.font = font
-	parts_list.custom_minimum_size = Vector2(0, 330)
+	parts_list.custom_minimum_size = Vector2(0, 400)
 	lv.add_child(parts_list)
 	var hint := _label("零件会坏：撞木箱、撞墙、重落地、爆缸、装置过热还硬用。\n绿 = 完好　黄 = 受损（效果打折）　红 = 损坏", 14, Pal.INK_SOFT)
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -278,6 +287,17 @@ func _build_ui() -> void:
 	add_child(bc)
 	bc.setup_ui(hud, font, viewport)
 
+	garage = Garage.new()
+	garage.anchor_right = 1.0
+	garage.anchor_bottom = 1.0
+	garage.offset_left = 20
+	garage.offset_top = 20
+	garage.offset_right = -20
+	garage.offset_bottom = -20
+	garage.visible = false
+	garage.finished.connect(_on_garage_done)
+	hud.add_child(garage)
+
 	toast_box = VBoxContainer.new()
 	toast_box.anchor_left = 0.5
 	toast_box.anchor_right = 0.5
@@ -324,14 +344,14 @@ func _build_ui() -> void:
 	speed_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	rv.add_child(speed_label)
 	rv.add_child(_label("装置", 16, Pal.INK_SOFT))
-	for k in ["J", "K", "L"]:
+	for k in ["J", "K", "L", "U", "I"]:
 		var dc := DeviceCard.new()
 		dc.key = k
 		dc.font = font
-		dc.custom_minimum_size = Vector2(0, 80)
+		dc.custom_minimum_size = Vector2(0, 76)
 		rv.add_child(dc)
 		device_cards.append(dc)
-	var keys := _label("A D 左右移动（按住）\n空格 拉汽笛（按住，放汽）\nJ K L 装置　　R 重新开始", 15, Pal.INK_SOFT)
+	var keys := _label("A D 左右移动（按住）　空格 拉汽笛\nJ K L U I 装置　R 重新开始", 15, Pal.INK_SOFT)
 	rv.add_child(keys)
 
 
@@ -377,11 +397,28 @@ func _pick(i: int) -> void:
 
 
 func _start(ids: Array) -> void:
-	chosen_devices = ids
+	# 新的一局：每个人都是同样的基础车 + 选的 2 个起始装置
+	career = {
+		"money": 50, "total": 0.0, "race_no": 1, "inventory": [],
+		"loadout": {
+			"parts": {"boiler": PartsDB.make("boiler_basic"), "wheels": PartsDB.make("wheels_wood"),
+				"suspension": PartsDB.make("susp_basic"), "chassis": PartsDB.make("chassis_wood")},
+			"devices": ids.map(func(i): return PartsDB.make(i)),
+		},
+		"rivals": Broadcast.RIVALS.map(func(r): return {"name": r["name"], "num": r["num"], "money": 50,
+			"total": 0.0, "mult": r["mult"], "parts": 0}),
+	}
+	_start_race()
+
+
+func _start_race() -> void:
+	var lo: Dictionary = career["loadout"]
+	chosen_devices = lo["devices"].map(func(d): return d["id"])
 	info = StageTown.info()
 	_build_world(chosen_devices)
-	sim = CarSim.new(track, info["start_s"], chosen_devices)
-	bc.start()
+	sim = CarSim.new(track, info["start_s"], [])
+	sim.load_loadout(lo)
+	bc.start(career["rivals"])
 	race_time = 0.0
 	tower_time = -1.0
 	obj_state.clear()
@@ -409,7 +446,11 @@ func _build_world(device_ids: Array, keep_track := false) -> void:
 		(crate_nodes[i] as Node3D).visible = track.obstacles[i]["alive"]
 	car = CarVisual.new()
 	world_root.add_child(car)
-	car.setup(device_ids)
+	var fixed := {}
+	if not career.is_empty():
+		for k in career["loadout"]["parts"]:
+			fixed[k] = career["loadout"]["parts"][k]["id"]
+	car.setup(device_ids, Pal.PLAYER, 2, fixed)
 	bc.build(world_root, track, info, r, device_ids)
 	Style.apply(style, world_root)
 	profile.track = track
@@ -419,6 +460,18 @@ func _build_world(device_ids: Array, keep_track := false) -> void:
 	car.rotation.y = -track.heading_at(start_s)
 	cam_heading = track.heading_at(start_s)
 	_update_camera(1.0, start_s, 0.0, track.height_at(start_s))
+
+
+func _open_garage() -> void:
+	state = State.GARAGE
+	overlay.visible = false
+	garage.auto = autopilot
+	garage.open(career)
+
+
+func _on_garage_done() -> void:
+	career["race_no"] += 1
+	_start_race()
 
 
 func _finish() -> void:
@@ -444,14 +497,35 @@ func _finish() -> void:
 	t += "观众打赏　+%d\n" % tips
 	t += "完赛名次：第 %d 名　+%d\n" % [placement, place_bonus]
 	t += "\n[b][font_size=28]本段收入：%d 金币[/font_size][/b]\n" % money
-	t += "\n[color=#6b4a2b]下一段：平原·风车大道（长直道、侧风、小土坡）\n按 R 重新开始[/color]"
+	# 累计：钱、总时间、零件损坏都带到下一段
+	career["money"] += money
+	career["total"] += race_time
+	career["loadout"]["parts"] = sim.parts.duplicate(true)
+	career["loadout"]["devices"] = sim.devices.duplicate(true)
+	var order := bc.standings(sim, race_time)
+	for k in career["rivals"].size():
+		var cr: Dictionary = career["rivals"][k]
+		var rs: CarSim = bc.rivals[k]["sim"]
+		var fin: float = bc.rivals[k]["finish"]
+		if fin < 0.0:
+			fin = race_time + maxf(0.0, info["finish_s"] - rs.s) / maxf(rs.speed, 10.0)
+		cr["total"] += fin
+		var rp := 1
+		for i in order.size():
+			if order[i]["name"] == cr["name"]:
+				rp = i + 1
+		cr["money"] += [40, 30, 20, 10][rp - 1] + 120 + randi_range(0, 60)
+	t += "持有金币：%d　　总时间：%s（第 %d 段结束）\n" % [career["money"], _fmt_time(career["total"]), career["race_no"]]
+	t += "\n[color=#6b4a2b][b]按 G（或 Enter）进入车库[/b]：竞标稀有零件、逛杂货铺、修车改车。　按 R 重新开始[/color]"
 	overlay_label.text = t
 	overlay.visible = true
 	if autopilot:
 		print("PLACE %d" % placement)
 		print("RESULT time=%.2f tower=%.2f money=%d crates_hit=%d explosions=%d tips=%d objectives=%s parts=%s" % [
 			race_time, tower_time, money, sim.crates_hit, sim.explosions, tips, str(obj_state), str(sim.parts)])
-		if shot_path == "":
+		if career_races > int(career["race_no"]):
+			_open_garage()
+		elif shot_path == "":
 			get_tree().quit()
 		else:
 			shot_time = 0.0
@@ -475,6 +549,8 @@ func _process(dt: float) -> void:
 		State.RACE:
 			_race_step(dt)
 		State.RESULT:
+			if Input.is_action_just_pressed("garage"):
+				_open_garage()
 			if sim:
 				sim.auto_drive = false
 				sim.in_steer = 0.0
@@ -508,10 +584,11 @@ func _race_step(dt: float) -> void:
 	else:
 		sim.in_steer = Input.get_axis("left", "right")
 		sim.in_whistle = Input.is_action_pressed("whistle")
-		for i in 3:
+		for i in 5:
 			if Input.is_action_just_pressed("dev%d" % (i + 1)):
 				sim.in_device[i] = true
 				(device_cards[i] as DeviceCard).flash = 0.15
+			sim.in_held[i] = Input.is_action_pressed("dev%d" % (i + 1))
 	# 固定步长模拟，结果与帧率无关
 	sim_accum += dt
 	while sim_accum >= SIM_DT:
@@ -616,9 +693,10 @@ func _refresh_panels() -> void:
 	parts_list.sim = sim
 	blueprint.queue_redraw()
 	parts_list.queue_redraw()
-	for i in 3:
+	for i in 5:
 		var dc: DeviceCard = device_cards[i]
 		dc.device = sim.devices[i] if sim and i < sim.devices.size() else {}
+		dc.locked = sim != null and i >= sim.device_slots()
 		dc.flash = maxf(0.0, dc.flash - get_process_delta_time())
 		dc.queue_redraw()
 	if sim:
@@ -704,7 +782,9 @@ func _check_screenshot() -> void:
 	if shot_path == "":
 		return
 	var ready := false
-	if shot_time < 0.0:
+	if shot_garage != "":
+		ready = state == State.GARAGE and garage.phase == shot_garage and garage.ai_wait <= 0.45
+	elif shot_time < 0.0:
 		ready = state == State.SELECT and Engine.get_process_frames() > 30
 	elif state == State.RESULT:
 		ready = true
