@@ -30,7 +30,13 @@ var burst: CPUParticles3D
 var whistle: CPUParticles3D
 
 
-func setup(device_ids: Array) -> void:
+var body_color := Pal.PLAYER
+var number := 2
+
+
+func setup(device_ids: Array, color: Color = Pal.PLAYER, num: int = 2) -> void:
+	body_color = color
+	number = num
 	scale = Vector3.ONE * 0.8
 	body = Node3D.new()
 	add_child(body)
@@ -92,6 +98,18 @@ func setup(device_ids: Array) -> void:
 			_placeholder_device(id, holder)
 		device_nodes[id] = holder
 
+	# 号码牌（车尾，像赛车选手）
+	var plate := _mesh_cyl(0.36, 0.36, 0.06, Color("f4e7c2"), Vector3(0, 1.0, 1.63), 0.6)
+	plate.rotation.x = PI * 0.5
+	var lbl := Label3D.new()
+	lbl.text = str(number)
+	lbl.font_size = 96
+	lbl.pixel_size = 0.005
+	lbl.modulate = Pal.INK
+	lbl.outline_size = 0
+	lbl.position = Vector3(0, 1.0, 1.67)
+	lbl.double_sided = false
+	body.add_child(lbl)
 	# 汽笛
 	if not body_model:
 		_mesh_cyl(0.1, 0.14, 0.5, Pal.BRASS, mounts["whistle"], 0.3)
@@ -124,7 +142,7 @@ func setup(device_ids: Array) -> void:
 
 # ===================================================================== 方块代替品
 func _placeholder_body() -> void:
-	_mesh_box(Vector3(1.9, 0.6, 3.2), Pal.PLAYER, Vector3(0, 0.85, 0))          # 车身
+	_mesh_box(Vector3(1.9, 0.6, 3.2), body_color, Vector3(0, 0.85, 0))          # 车身
 	_mesh_box(Vector3(2.0, 0.12, 3.3), Pal.BRASS, Vector3(0, 0.6, 0))           # 黄铜饰边
 	_mesh_box(Vector3(1.5, 0.5, 0.9), Pal.WOOD, Vector3(0, 1.4, -0.6))          # 座位
 	_mesh_cyl(0.18, 0.18, 0.15, Pal.BRASS, Vector3(-0.6, 1.0, -1.65), 0.3).rotation.x = PI * 0.5
@@ -302,6 +320,16 @@ func _drop(node: Node3D, ground_y: float) -> void:
 	tw.tween_property(node, "global_position:y", ground_y + 0.3, 0.6).set_trans(Tween.TRANS_BOUNCE).set_ease(Tween.EASE_OUT)
 	tw.tween_property(node, "rotation:z", node.rotation.z + randf_range(-2.0, 2.0), 0.6)
 	tw.tween_property(node, "rotation:x", node.rotation.x + randf_range(-1.0, 1.0), 0.6)
+
+
+## 设定渲染层（回放用的车放在第 2 层，主镜头看不到）
+func set_layer(mask: int) -> void:
+	var stack: Array = [self]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is VisualInstance3D:
+			(n as VisualInstance3D).layers = mask
+		stack.append_array(n.get_children())
 
 
 func explode() -> void:

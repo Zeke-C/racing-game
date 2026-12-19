@@ -18,7 +18,9 @@ var world_root: Node3D
 var camera: Camera3D
 var cam_heading := 0.0
 var crate_nodes: Array = []
-var crowd_nodes: Array = []
+var bc: Broadcast
+var was_whistling := false
+var placement := 1
 
 var race_time := 0.0
 var countdown := 0.0
@@ -198,6 +200,7 @@ func _build_ui() -> void:
 	camera = Camera3D.new()
 	camera.fov = 55.0
 	camera.far = 600.0
+	camera.cull_mask = 1     # 第 2 层是回放用的车，主镜头不看
 	viewport.add_child(camera)
 
 	hud = Control.new()
@@ -240,9 +243,9 @@ func _build_ui() -> void:
 	obj_panel.anchor_top = 1.0
 	obj_panel.anchor_bottom = 1.0
 	obj_panel.offset_left = 16
-	obj_panel.offset_top = -210
+	obj_panel.offset_top = -276
 	obj_panel.offset_right = 470
-	obj_panel.offset_bottom = -16
+	obj_panel.offset_bottom = -76
 	hud.add_child(obj_panel)
 	objectives_label = RichTextLabel.new()
 	objectives_label.bbcode_enabled = true
@@ -259,9 +262,9 @@ func _build_ui() -> void:
 	crowd_panel.anchor_top = 1.0
 	crowd_panel.anchor_bottom = 1.0
 	crowd_panel.offset_left = -330
-	crowd_panel.offset_top = -120
+	crowd_panel.offset_top = -180
 	crowd_panel.offset_right = -16
-	crowd_panel.offset_bottom = -16
+	crowd_panel.offset_bottom = -76
 	hud.add_child(crowd_panel)
 	var cv := VBoxContainer.new()
 	crowd_panel.add_child(cv)
@@ -270,6 +273,10 @@ func _build_ui() -> void:
 	cv.add_child(crowd_bar)
 	tips_label = _label("观众打赏：0 金币", 18, Pal.INK_SOFT)
 	cv.add_child(tips_label)
+
+	bc = Broadcast.new()
+	add_child(bc)
+	bc.setup_ui(hud, font, viewport)
 
 	toast_box = VBoxContainer.new()
 	toast_box.anchor_left = 0.5
@@ -374,6 +381,7 @@ func _start(ids: Array) -> void:
 	info = StageTown.info()
 	_build_world(chosen_devices)
 	sim = CarSim.new(track, info["start_s"], chosen_devices)
+	bc.start()
 	race_time = 0.0
 	tower_time = -1.0
 	obj_state.clear()
@@ -399,10 +407,10 @@ func _build_world(device_ids: Array, keep_track := false) -> void:
 	crate_nodes = r["crates"]
 	for i in track.obstacles.size():
 		(crate_nodes[i] as Node3D).visible = track.obstacles[i]["alive"]
-	crowd_nodes = r["crowds"]
 	car = CarVisual.new()
 	world_root.add_child(car)
 	car.setup(device_ids)
+	bc.build(world_root, track, info, r, device_ids)
 	Style.apply(style, world_root)
 	profile.track = track
 	profile.info = info
@@ -415,6 +423,7 @@ func _build_world(device_ids: Array, keep_track := false) -> void:
 
 func _finish() -> void:
 	state = State.RESULT
+	placement = bc.on_player_finish(race_time, sim)
 	for id in ["no_crate", "no_boom"]:
 		if obj_state[id] == "pending":
 			obj_state[id] = "done"
@@ -423,21 +432,23 @@ func _finish() -> void:
 			obj_state[id] = "failed"
 	var money := 0
 	var t := "[center][b][font_size=34]冲过终点！[/font_size][/b][/center]\n"
-	t += "[center][font_size=30]本段用时 %s[/font_size][/center]\n\n" % _fmt_time(race_time)
+	t += "[center][font_size=30]第 %d 名 · 本段用时 %s[/font_size][/center]\n\n" % [placement, _fmt_time(race_time)]
 	for o in info["objectives"]:
 		var ok: bool = obj_state[o["id"]] == "done"
 		var r: int = o["reward"] if ok else 0
 		money += r
 		t += "%s %s%s　+%d\n" % ["✔" if ok else "✘", "【主目标】" if o.get("main", false) else "", o["text"], r]
 	var tips := int(sim.tips)
-	money += tips + 40
+	var place_bonus: int = [40, 30, 20, 10][placement - 1]
+	money += tips + place_bonus
 	t += "观众打赏　+%d\n" % tips
-	t += "完赛名次奖金（单人测试 = 第 1 名）　+40\n"
+	t += "完赛名次：第 %d 名　+%d\n" % [placement, place_bonus]
 	t += "\n[b][font_size=28]本段收入：%d 金币[/font_size][/b]\n" % money
 	t += "\n[color=#6b4a2b]下一段：平原·风车大道（长直道、侧风、小土坡）\n按 R 重新开始[/color]"
 	overlay_label.text = t
 	overlay.visible = true
 	if autopilot:
+		print("PLACE %d" % placement)
 		print("RESULT time=%.2f tower=%.2f money=%d crates_hit=%d explosions=%d tips=%d objectives=%s parts=%s" % [
 			race_time, tower_time, money, sim.crates_hit, sim.explosions, tips, str(obj_state), str(sim.parts)])
 		if shot_path == "":
@@ -454,11 +465,13 @@ func _process(dt: float) -> void:
 				if Input.is_action_just_pressed("pick%d" % (i + 1)):
 					_pick(i)
 		State.COUNTDOWN:
+			bc.step_sim(dt, false)
 			countdown -= dt
 			timer_label.text = "%d" % int(ceil(countdown)) if countdown > 0.0 else "出发！"
 			if countdown <= 0.0:
 				state = State.RACE
 				_toast("出发！", Pal.OK)
+				timer_label.text = ""
 		State.RACE:
 			_race_step(dt)
 		State.RESULT:
@@ -466,6 +479,8 @@ func _process(dt: float) -> void:
 				sim.auto_drive = false
 				sim.in_steer = 0.0
 				sim.step(dt)
+				bc.step_sim(dt, true)
+				race_time += dt   # 继续计时，让后面的对手有完赛时间
 	if Input.is_action_just_pressed("style"):
 		style = (style + 1) % Style.NAMES.size()
 		_toast("画面风格：" + Style.NAMES[style], Pal.BRASS)
@@ -481,7 +496,7 @@ func _process(dt: float) -> void:
 		profile.car_s = sim.s
 		profile.car_y = sim.y
 	profile.queue_redraw()
-	_animate_crowd()
+	bc.update(dt, sim, race_time, state == State.RACE or state == State.RESULT)
 	_refresh_panels()
 	_check_screenshot()
 
@@ -501,12 +516,18 @@ func _race_step(dt: float) -> void:
 	sim_accum += dt
 	while sim_accum >= SIM_DT:
 		sim.step(SIM_DT)
+		bc.step_sim(SIM_DT, true)
 		sim_accum -= SIM_DT
 	_handle_events()
+	bc.record(race_time, car)
+	if sim.whistling and not was_whistling:
+		bc.on_event({"type": "whistle"}, sim, race_time)
+	was_whistling = sim.whistling
 	if tower_time < 0.0 and sim.s >= info["tower_s"]:
 		tower_time = race_time
 		if race_time <= info["tower_deadline"]:
 			obj_state["tower"] = "done"
+			bc.on_event({"type": "tower"}, sim, race_time)
 			_toast("当！钟楼目标完成 +100", Pal.OK)
 		else:
 			obj_state["tower"] = "failed"
@@ -521,6 +542,7 @@ func _race_step(dt: float) -> void:
 
 func _handle_events() -> void:
 	for e in sim.events:
+		bc.on_event(e, sim, race_time)
 		match e["type"]:
 			"explode":
 				car.explode()
@@ -529,33 +551,20 @@ func _handle_events() -> void:
 					obj_state["no_boom"] = "failed"
 			"crash":
 				_break_crate(e)
-				_toast("撞到木箱！", Pal.DANGER)
 				if obj_state["no_crate"] == "pending":
 					obj_state["no_crate"] = "failed"
 			"smash":
 				_break_crate(e)
-				_toast("撞角撞碎木箱！观众欢呼", Pal.BRASS)
 			"damage":
 				if autopilot:
 					print("DMG %.1fs s=%.0f %s %s" % [race_time, sim.s, e["part"], e["reason"]])
 				var st := "受损" if e["state"] == "damaged" else ("损坏！" if e["state"] == "broken" else "")
 				_toast("%s %s（%s）" % [e["part"], st, e["reason"]], Pal.WARN if e["state"] == "damaged" else Pal.DANGER)
-			"land":
-				if e["air"] > 0.5:
-					_toast("腾空 %.1f 秒！" % e["air"], Pal.BRASS)
 			"hard_landing":
 				_toast("重落地！", Pal.DANGER)
-			"near_miss":
-				_toast("惊险闪过！", Pal.BRASS)
 			"objective":
 				obj_state[e["id"]] = "done"
 				_toast("目标完成：在观众区腾空 +20", Pal.OK)
-			"rocket":
-				_toast("火箭点火！", Pal.COPPER)
-			"charge":
-				_toast("冲撞！", Pal.COPPER)
-			"wall":
-				_toast("撞墙！", Pal.DANGER)
 			"msg":
 				_toast(e["text"], Pal.INK_SOFT)
 	sim.events.clear()
@@ -600,14 +609,6 @@ func _update_camera(dt: float, s: float, lat: float, y: float) -> void:
 		return
 	camera.position = target - fwd * 14.0 + Vector3(0, 13.5, 0)
 	camera.look_at(target + fwd * 9.0, Vector3.UP)
-
-
-func _animate_crowd() -> void:
-	var t := Time.get_ticks_msec() / 1000.0
-	var excite := (sim.crowd / 100.0) if sim else 0.0
-	for p in crowd_nodes:
-		var n: Node3D = p
-		n.position.y = n.get_meta("base_y") + absf(sin(t * 9.0 + n.get_meta("phase"))) * (0.08 + 0.5 * excite)
 
 
 func _refresh_panels() -> void:

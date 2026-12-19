@@ -37,6 +37,7 @@ static func build_track() -> Track:
 		{"from": 443, "to": 543},
 		{"from": 585, "to": 625},
 	]
+	t.stand_zones = [{"from": 0, "to": 50}] + t.crowd_zones + [{"from": 770, "to": 818}]
 	# 4 条车道：L1 = -5.25, L2 = -1.75, L3 = 1.75, L4 = 5.25
 	var L1 := -5.25
 	var L2 := -1.75

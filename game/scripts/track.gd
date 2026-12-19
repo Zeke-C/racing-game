@@ -11,7 +11,8 @@ var length := 0.0
 var width := 14.0
 var height_keys: Array = []            # [[s, h], ...]，按 s 递增
 var surfaces: Array = []               # [{from, to, type}]
-var crowd_zones: Array = []            # [{from, to}]
+var crowd_zones: Array = []            # [{from, to}] 观众区（打赏 ×2、腾空目标）
+var stand_zones: Array = []            # [{from, to}] 有看台的地方（含起点、终点）
 var obstacles: Array = []              # [{s, lat, alive}]
 
 
