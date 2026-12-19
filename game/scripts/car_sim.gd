@@ -15,6 +15,8 @@ const LANE_W := 3.5
 
 # ---------- 输入（每帧由外部设置） ----------
 var in_steer := 0.0             # 按住 A / D：-1 左 ~ +1 右
+var ghost := false             # 对手车：不撞箱、不管锅炉、不算打赏
+var speed_mult := 1.0
 var auto_drive := true          # 自动往前开（结束时关掉，车会慢慢停下）
 var in_whistle := false         # 按住
 var in_device := [false, false, false]   # 本帧按下
@@ -144,7 +146,7 @@ func speed_kmh() -> float:
 
 
 func top_speed() -> float:
-	return 24.0 * (0.55 + 0.45 * eff(parts["wheels"])) * (0.9 + 0.1 * eff(parts["chassis"]))
+	return 24.0 * speed_mult * (0.55 + 0.45 * eff(parts["wheels"])) * (0.9 + 0.1 * eff(parts["chassis"]))
 
 
 ## 弯道安全速度（m/s）：弯越急、轮子越差，安全速度越低
@@ -169,6 +171,13 @@ func next_sharp_turn(look: float = 60.0) -> Array:
 
 # =====================================================================
 func step(dt: float) -> void:
+	if ghost:
+		_step_devices(dt)
+		_step_drive(dt)
+		_step_vertical(dt)
+		in_device = [false, false, false]
+		events.clear()
+		return
 	_step_boiler(dt)
 	_step_devices(dt)
 	_step_drive(dt)

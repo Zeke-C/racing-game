@@ -7,16 +7,15 @@ const BUILDING_COLORS := ["a34a32", "c98d4a", "e2d3ad", "7d8f86", "8a5a3c", "b56
 
 static func build(root: Node3D, track: Track, info: Dictionary) -> Dictionary:
 	var crate_nodes: Array = []
-	var crowd_nodes: Array = []
 	_build_environment(root)
 	_build_road(root, track)
 	_build_buildings(root, track, info)
-	crowd_nodes = _build_crowds(root, track)
+	var crowd := _build_crowds(root, track, info)
 	crate_nodes = _build_crates(root, track)
 	_build_gate(root, track, info["start_s"] + 4.0, "起点", Color("2f4f6f"))
 	_build_gate(root, track, info["finish_s"], "终点", Pal.DANGER)
 	_build_tower(root, track, info["tower_s"])
-	return {"crates": crate_nodes, "crowds": crowd_nodes}
+	return {"crates": crate_nodes, "crowd": crowd}
 
 
 static func _build_environment(root: Node3D) -> void:
@@ -150,8 +149,9 @@ static func _build_buildings(root: Node3D, track: Track, info: Dictionary) -> vo
 				skip = true
 			if side > 0.0 and absf(s - info["tower_s"]) < 12.0:
 				skip = true
-			if track.in_crowd_zone(s):
-				skip = true   # 观众区放观众，不放房子
+			for z in track.stand_zones:
+				if s + w > z["from"] and s < z["to"]:
+					skip = true   # 看台区放观众，不放房子
 			if not skip and absf(track.heading_at(s + w) - track.heading_at(s)) < 0.25:
 				var hgt := rng.randf_range(6.0, 13.0)
 				var depth := 8.0
@@ -188,42 +188,65 @@ static func _build_buildings(root: Node3D, track: Track, info: Dictionary) -> vo
 			s += w
 
 
-static func _build_crowds(root: Node3D, track: Track) -> Array:
-	var nodes: Array = []
+static func _build_crowds(root: Node3D, track: Track, info: Dictionary) -> Crowd:
+	var half := track.width * 0.5
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 7
-	var half := track.width * 0.5
-	var colors := [Color("b8342a"), Color("2f4f6f"), Color("d9a521"), Color("4f8a3c"), Color("e9dcb8"), Color("6b3f6b")]
-	for z in track.crowd_zones:
+	for z in track.stand_zones:
+		# 木制看台（3 层台阶）+ 围栏，每 2 米一段跟着弯道走
 		var s: float = z["from"]
 		while s < z["to"]:
+			var y := track.height_at(s)
 			for side in [-1.0, 1.0]:
-				# 围栏
-				var fence := _box(Vector3(0.15, 0.9, 2.0), Pal.WOOD)
-				_place(fence, track, s, (half + 2.3) * side, track.height_at(s) + 0.7)
+				var fence := _box(Vector3(0.12, 0.9, 2.05), Pal.WOOD)
+				_place(fence, track, s + 1.0, (half + 2.6) * side, y + 0.7)
 				root.add_child(fence)
-				for row in 2:
-					if rng.randf() < 0.25:
-						continue
-					var p := MeshInstance3D.new()
-					var cm := CapsuleMesh.new()
-					cm.radius = 0.32
-					cm.height = 1.5
-					p.mesh = cm
-					p.material_override = Pal.mat(colors[rng.randi() % colors.size()])
-					var base_y := track.height_at(s) + 0.25 + 0.75 + row * 0.5
-					_place(p, track, s + rng.randf_range(-0.6, 0.6), (half + 3.2 + row * 1.2) * side, base_y)
-					p.set_meta("base_y", base_y)
-					p.set_meta("phase", rng.randf() * TAU)
-					root.add_child(p)
-					nodes.append(p)
+				for tier in 3:
+					var step := _box(Vector3(1.3, 0.25 + tier * 0.6, 2.05), Color("8a6440") if tier % 2 == 0 else Color("7a5636"))
+					_place(step, track, s + 1.0, (half + 3.4 + tier * 1.3) * side, y + 0.25 + (0.25 + tier * 0.6) * 0.5 - 0.1)
+					root.add_child(step)
 			s += 2.0
-		# 彩旗
+		# 彩旗：挂在看台上方的一串三角旗
 		for side in [-1.0, 1.0]:
-			var flag := _box(Vector3(0.1, 1.2, 1.6), Pal.BRASS)
-			_place(flag, track, z["from"], (half + 2.3) * side, track.height_at(z["from"]) + 2.0)
-			root.add_child(flag)
-	return nodes
+			var k := 0
+			var fs: float = z["from"]
+			while fs < z["to"]:
+				var flag := MeshInstance3D.new()
+				var pm := PrismMesh.new()
+				pm.size = Vector3(0.6, 0.7, 0.05)
+				flag.mesh = pm
+				flag.material_override = Pal.mat([Pal.DANGER, Pal.BRASS, Pal.BLUEPRINT][k % 3])
+				_place(flag, track, fs, (half + 5.0) * side, track.height_at(fs) + 4.3)
+				flag.rotation.z = PI
+				root.add_child(flag)
+				fs += 1.6
+				k += 1
+		# 黄铜大喇叭（解说员的声音从这里出来）
+		for side in [-1.0, 1.0]:
+			_build_horn(root, track, z["from"] + 2.0, (half + 2.0) * side, side)
+	var crowd := Crowd.new()
+	root.add_child(crowd)
+	crowd.build(track, info)
+	return crowd
+
+
+static func _build_horn(root: Node3D, track: Track, s: float, lat: float, side: float) -> void:
+	var holder := Node3D.new()
+	_place(holder, track, s, lat, track.height_at(s))
+	root.add_child(holder)
+	var pole := _box(Vector3(0.18, 4.5, 0.18), Pal.IRON)
+	pole.position.y = 2.25
+	holder.add_child(pole)
+	var horn := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.08
+	cm.bottom_radius = 0.6
+	cm.height = 1.2
+	horn.mesh = cm
+	horn.material_override = Pal.mat(Pal.BRASS, 0.35, 0.6)
+	horn.position = Vector3(-side * 0.5, 4.4, 0)
+	horn.rotation.z = side * PI * 0.5
+	holder.add_child(horn)
 
 
 static func _build_crates(root: Node3D, track: Track) -> Array:
