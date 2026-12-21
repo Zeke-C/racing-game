@@ -43,6 +43,7 @@ var pressure := 60.0
 var over_timer := 0.0
 var stall := 0.0
 var boost := 0.0
+var boost_top := 10.0            # 这次加速能多冲多快（m/s）
 var whistling := false
 var wall_cd := 0.0
 var cobble_wear := 0.0
@@ -162,7 +163,7 @@ func top_speed() -> float:
 	match pid("boiler"):
 		"boiler_high": m *= 1.08
 	match pid("wheels"):
-		"wheels_bigfoot": m *= 0.95
+		"wheels_bigfoot": m *= 0.98
 	match pid("chassis"):
 		"chassis_iron": m *= 0.97
 	return 24.0 * speed_mult * m * (0.55 + 0.45 * eff(parts["wheels"])) * (0.9 + 0.1 * eff(parts["chassis"]))
@@ -175,7 +176,7 @@ func safe_speed_at(at_s: float) -> float:
 		return 999.0
 	var grip := 7.5 * (0.6 + 0.4 * eff(parts["wheels"]))
 	if pid("wheels") == "wheels_wide":
-		grip *= 1.44   # 安全速度 +20%
+		grip *= 1.32   # 安全速度约 +15%
 	elif pid("wheels") == "wheels_bigfoot":
 		grip *= 0.9
 	return sqrt(grip / k)
@@ -212,7 +213,7 @@ func step(dt: float) -> void:
 
 func _step_boiler(dt: float) -> void:
 	# 压力自己往上涨（像烧水壶），锅炉坏了涨得慢
-	var regen := 11.0 * eff(parts["boiler"])
+	var regen := Tuning.BOILER_REGEN * eff(parts["boiler"])
 	if pid("boiler") == "boiler_high":
 		regen *= 1.4
 	for i in devices.size():
@@ -226,7 +227,7 @@ func _step_boiler(dt: float) -> void:
 	pressure = clampf(pressure, 0.0, RED_LINE)
 	if pressure >= MAX_PRESSURE:
 		over_timer += dt
-		var hold := 2.5
+		var hold := Tuning.EXPLODE_HOLD
 		match pid("boiler"):
 			"boiler_big": hold = 4.0
 			"boiler_high": hold = 1.8
@@ -262,18 +263,19 @@ func _use_device(d: Dictionary) -> void:
 		return
 	match d["id"]:
 		"rocket":
-			if not _spend(30.0):
+			if not _spend(Tuning.ROCKET_COST):
 				return
-			boost = 2.0
+			boost = Tuning.ROCKET_TIME
+			boost_top = Tuning.ROCKET_TOP
 			events.append({"type": "rocket"})
 			_heat_check(d, 60.0)
 		"spring":
 			if not grounded:
 				return
-			if not _spend(20.0):
+			if not _spend(Tuning.SPRING_COST):
 				return
 			grounded = false
-			vy = 9.0 * (1.15 if pid("chassis") == "chassis_alu" else 1.0)
+			vy = Tuning.SPRING_VY * (1.15 if pid("chassis") == "chassis_alu" else 1.0)
 			air_time = 0.0
 			air_in_crowd = false
 			events.append({"type": "jump"})
@@ -282,6 +284,7 @@ func _use_device(d: Dictionary) -> void:
 			if not _spend(15.0):
 				return
 			boost = maxf(boost, 1.0)
+			boost_top = Tuning.RAM_CHARGE_TOP
 			events.append({"type": "charge"})
 			_heat_check(d, 50.0)
 		"firework":
@@ -337,8 +340,9 @@ func _step_devices(dt: float) -> void:
 		match d["id"]:
 			"big_rocket":
 				if pressure > 2.0:
-					pressure -= 28.0 * dt
+					pressure -= Tuning.BIG_ROCKET_COST * dt
 					boost = maxf(boost, 0.15)
+					boost_top = Tuning.BIG_ROCKET_TOP
 					d["heat"] = minf(100.0, d["heat"] + 30.0 * dt)
 					if d["heat"] >= 99.0:
 						damage_device(d, "过热")
@@ -359,9 +363,12 @@ func _step_drive(dt: float) -> void:
 	var top := top_speed()
 	var surf := track.surface_at(s)
 	if surf == "cobble":
-		top *= lerpf(0.72, 0.95, susp)
-	if pid("wheels") == "wheels_bigfoot" or pid("suspension") == "susp_hydraulic":
-		top = top_speed()   # 石板路不减速
+		top *= lerpf(Tuning.COBBLE_SLOW_DAMAGED, Tuning.COBBLE_SLOW_OK, susp)
+	if surf == "cobble":
+		if pid("wheels") == "wheels_bigfoot" or pid("suspension") == "susp_hydraulic":
+			top = top_speed()   # 石板路不减速
+		elif pid("wheels") == "wheels_wide":
+			top = lerpf(top, top_speed(), 0.25)   # 宽胎在石板路上稳一点
 	var power := 0.0 if stall > 0.0 or repair_t > 0.0 else 1.0
 
 	# 自动驾驶速度：平常全速，前方有急弯就提前减速到安全速度
@@ -377,9 +384,9 @@ func _step_drive(dt: float) -> void:
 		a += (11.0 * (1.0 - maxf(speed, 0.0) / top) + 2.0) * power
 	elif speed > target_v + 0.5 and boost <= 0.0:
 		a -= 18.0 if auto_drive else 6.0
-	if boost > 0.0 and speed < top + 10.0:
-		a += 20.0
-	if speed > top + (10.0 if boost > 0.0 else 0.0):
+	if boost > 0.0 and speed < top + boost_top:
+		a += 20.0 + (4.0 if boost_top > 12.0 else 0.0)
+	if speed > top + (boost_top if boost > 0.0 else 0.0):
 		a -= (speed - top) * 0.8
 	if grounded:
 		a -= G * prev_slope * 0.5
@@ -421,7 +428,8 @@ func _step_drive(dt: float) -> void:
 			damage("wheels", 1, "弯道太快撞墙")
 
 	# 在石板路上开火箭（太快）会磨损轮子
-	if surf == "cobble" and grounded and boost > 0.0 and speed > 20.0:
+	var cobble_proof := pid("wheels") == "wheels_bigfoot" or pid("suspension") == "susp_hydraulic"
+	if surf == "cobble" and grounded and boost > 0.0 and speed > 20.0 and not cobble_proof:
 		cobble_wear += dt * (speed - 17.0) / 8.0 * (1.5 - susp)
 		if cobble_wear >= 1.0:
 			cobble_wear = 0.0
@@ -511,4 +519,4 @@ func _step_crowd(dt: float) -> void:
 	if not grounded:
 		add_crowd(10.0 * dt)
 	crowd = maxf(0.0, crowd - 4.0 * dt)
-	tips = minf(80.0, tips + crowd / 100.0 * 3.5 * dt)
+	tips = minf(Tuning.TIPS_MAX, tips + crowd / 100.0 * 3.5 * dt)

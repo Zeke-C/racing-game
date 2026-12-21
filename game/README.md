@@ -62,6 +62,7 @@
 | 文件 | 内容 |
 |---|---|
 | `scripts/main.gd` | 画面布局、流程（选装置 → 倒数 → 比赛 → 结算）、HUD |
+| `scripts/tuning.gd` | **主要数值都在这里** |
 | `scripts/car_sim.gd` | 车辆模拟（纯逻辑）：驾驶、锅炉、耐久、装置、观众热度 |
 | `scripts/track.gd` | 赛道数据：路径、高度、地面类型、障碍物 |
 | `scripts/stage_town.gd` | 第 1 段的赛道和目标（改这里就能改赛道） |
@@ -69,13 +70,16 @@
 | `scripts/car_visual.gd` | 车的外观和粒子（蒸汽、黑烟、火箭火焰） |
 | `scripts/ui/*.gd` | 压力表、装置卡、蓝图、零件清单、地形剖面条 |
 
-所有数值（速度、压力、伤害）都是暂定，直接改 `car_sim.gd` 顶部和各函数里的数字。
+主要数值集中在 `scripts/tuning.gd`（经济、对手、锅炉、石板路、装置），零件价格和耐久在 `scripts/parts_db.gd`，对手速度在 `scripts/broadcast.gd` 的 `RIVALS`。
 
 ## 测试用命令
 
 ```bash
 # 自动驾驶跑一次，在终端印出结果（不开窗口）
 godot --headless --path game -- --autopilot --pick=1,3
+
+# 测试某个零件的效果（开局就装上）
+godot --headless --fixed-fps 60 --path game -- --autopilot --pick=1,3 --loadout=wheels_wide
 
 # 自动连跑 3 段（中间自动进车库）
 godot --headless --path game -- --autopilot --pick=1,3 --career=3

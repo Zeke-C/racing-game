@@ -154,7 +154,7 @@ func _start_auction() -> void:
 	for r in career["rivals"]:
 		var vals := {}
 		for c in cards:
-			vals[c] = randi_range(30, 130)
+			vals[c] = randi_range(Tuning.AI_VALUE_MIN, Tuning.AI_VALUE_MAX)
 		bidders.append({"name": r["name"], "me": false, "money": r["money"], "total": r["total"], "values": vals, "ref": r})
 	bidders.sort_custom(func(a, b): return a["total"] > b["total"])   # 总时间最慢的先开始
 	bids.clear()
@@ -260,6 +260,8 @@ func _ai_decide(b: Dictionary) -> void:
 	var second: int = vals[-2] if vals.size() > 1 else 0
 	# 越想要某一个零件（跟第二想要的差距越大），越愿意为了第一顺位出高价
 	var want := int(best * 0.6 + (best - second) * 0.8 + randf_range(-10, 10))
+	# 钱越多越敢出价（不然钱只会一直堆着）
+	want = int(want * clampf(float(b["money"]) / Tuning.AI_RICH_MONEY, 0.6, 2.5))
 	want = mini(want, b["money"])
 	if high + 10 <= want:
 		_raise(high + (10 if randf() < 0.7 else 20))
@@ -308,7 +310,7 @@ func _take(id: String) -> void:
 		career["inventory"].append(PartsDB.make(id))
 	else:
 		who["ref"]["parts"] += 1
-		who["ref"]["mult"] += 0.01      # 对手拿到稀有零件：车子变快一点
+		who["ref"]["mult"] += Tuning.RIVAL_PART_SPEEDUP   # 对手拿到稀有零件：车子变快一点
 	pick_index += 1
 	ai_wait = 0.8
 	if pick_index >= pick_order.size() or cards.is_empty():
