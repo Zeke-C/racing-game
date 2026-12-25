@@ -58,6 +58,7 @@ var auto_pick: Array = []
 var shot_path := ""
 var shot_time := -1.0
 var shot_garage := ""
+var test_loadout: Array = []   # 测试用：开局就装上的零件 id
 var sim_accum := 0.0
 const SIM_DT := 1.0 / 120.0
 
@@ -96,6 +97,8 @@ func _parse_args() -> void:
 			showcase = true
 		elif a.begins_with("--shot-garage="):
 			shot_garage = a.split("=")[1]
+		elif a.begins_with("--loadout="):
+			test_loadout = Array(a.split("=")[1].split(",", false))
 		elif a.begins_with("--career="):
 			career_races = int(a.split("=")[1])
 		elif a.begins_with("--style="):
@@ -399,7 +402,7 @@ func _pick(i: int) -> void:
 func _start(ids: Array) -> void:
 	# 新的一局：每个人都是同样的基础车 + 选的 2 个起始装置
 	career = {
-		"money": 50, "total": 0.0, "race_no": 1, "inventory": [],
+		"money": Tuning.START_MONEY, "total": 0.0, "race_no": 1, "inventory": [],
 		"loadout": {
 			"parts": {"boiler": PartsDB.make("boiler_basic"), "wheels": PartsDB.make("wheels_wood"),
 				"suspension": PartsDB.make("susp_basic"), "chassis": PartsDB.make("chassis_wood")},
@@ -413,6 +416,13 @@ func _start(ids: Array) -> void:
 
 func _start_race() -> void:
 	var lo: Dictionary = career["loadout"]
+	if career["race_no"] == 1:
+		for id in test_loadout:
+			var slot := PartsDB.slot_of(id)
+			if slot == "device":
+				lo["devices"].append(PartsDB.make(id))
+			else:
+				lo["parts"][slot] = PartsDB.make(id)
 	chosen_devices = lo["devices"].map(func(d): return d["id"])
 	info = StageTown.info()
 	_build_world(chosen_devices)
@@ -492,7 +502,7 @@ func _finish() -> void:
 		money += r
 		t += "%s %s%s　+%d\n" % ["✔" if ok else "✘", "【主目标】" if o.get("main", false) else "", o["text"], r]
 	var tips := int(sim.tips)
-	var place_bonus: int = [40, 30, 20, 10][placement - 1]
+	var place_bonus: int = Tuning.PLACE_BONUS[placement - 1]
 	money += tips + place_bonus
 	t += "观众打赏　+%d\n" % tips
 	t += "完赛名次：第 %d 名　+%d\n" % [placement, place_bonus]
@@ -514,13 +524,15 @@ func _finish() -> void:
 		for i in order.size():
 			if order[i]["name"] == cr["name"]:
 				rp = i + 1
-		cr["money"] += [40, 30, 20, 10][rp - 1] + 120 + randi_range(0, 60)
+		cr["money"] += Tuning.PLACE_BONUS[rp - 1] + Tuning.RIVAL_INCOME + randi_range(0, Tuning.RIVAL_INCOME_RANDOM)
 	t += "持有金币：%d　　总时间：%s（第 %d 段结束）\n" % [career["money"], _fmt_time(career["total"]), career["race_no"]]
 	t += "\n[color=#6b4a2b][b]按 G（或 Enter）进入车库[/b]：竞标稀有零件、逛杂货铺、修车改车。　按 R 重新开始[/color]"
 	overlay_label.text = t
 	overlay.visible = true
 	if autopilot:
 		print("PLACE %d" % placement)
+		print("CAREER race=%d money=%d total=%.1f rivals=%s" % [career["race_no"], career["money"], career["total"],
+			str(career["rivals"].map(func(r): return "%s:%.1fs/%d金/x%.3f" % [r["name"], r["total"], r["money"], r["mult"]]))])
 		print("RESULT time=%.2f tower=%.2f money=%d crates_hit=%d explosions=%d tips=%d objectives=%s parts=%s" % [
 			race_time, tower_time, money, sim.crates_hit, sim.explosions, tips, str(obj_state), str(sim.parts)])
 		if career_races > int(career["race_no"]):
@@ -764,10 +776,14 @@ func _autopilot(_dt: float) -> void:
 			best = cand
 	sim.in_steer = clampf((best - sim.lat) * 0.8 - sim.lat_vel * 0.25, -1.0, 1.0)
 	var slow: bool = not sim.next_sharp_turn(70.0).is_empty()
+	# 石板路上开火箭会颠坏轮子（除非有大脚轮 / 液压悬挂），自动驾驶避开
+	if track.surface_at(sim.s) == "cobble" or track.surface_at(sim.s + 30.0) == "cobble":
+		if not (sim.pid("wheels") == "wheels_bigfoot" or sim.pid("suspension") == "susp_hydraulic"):
+			slow = true
 	sim.in_whistle = sim.pressure > 95.0
 	for i in sim.devices.size():
 		var d: Dictionary = sim.devices[i]
-		if d["heat"] > 10.0:
+		if d["heat"] > 10.0 and not d["id"] in ["big_rocket", "glider", "coal_feeder"]:
 			continue
 		match d["id"]:
 			"spring":
@@ -776,6 +792,26 @@ func _autopilot(_dt: float) -> void:
 			"rocket":
 				if sim.pressure > 70.0 and not slow:
 					sim.in_device[i] = true
+			"big_rocket":
+				sim.in_held[i] = sim.pressure > 35.0 and not slow and d["heat"] < 80.0
+			"glider":
+				sim.in_held[i] = not sim.grounded and sim.vy < 0.0
+			"firework":
+				if track.in_crowd_zone(sim.s) and sim.pressure > 40.0:
+					sim.in_device[i] = true
+			"coal_feeder":
+				sim.in_held[i] = sim.pressure < 50.0
+			"water_cooler":
+				if sim.pressure > 90.0:
+					sim.in_device[i] = true
+			"repair_kit":
+				if sim.any_damaged() and slow:
+					sim.in_device[i] = true
+	for i in sim.devices.size():
+		if sim.devices[i]["id"] in ["big_rocket", "glider", "coal_feeder"]:
+			pass
+		elif sim.devices[i]["heat"] > 10.0:
+			sim.in_held[i] = false
 
 
 func _check_screenshot() -> void:
